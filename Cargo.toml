@@ -1,0 +1,29 @@
+[package]
+name = "tabi"
+version = "0.1.0"
+edition = "2024"
+description = "Wayland-native tiling terminal with a small memory footprint"
+
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+xkbcommon = { version = "0.9", default-features = false, features = ["wayland"] }
+freetype-sys = "0.24"
+vte = "0.15"
+unicode-width = "0.2"
+unicode-normalization = "0.1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Fast rebuilds with nearly release speed: cargo build --profile quick
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
