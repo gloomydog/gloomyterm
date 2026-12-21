@@ -20,6 +20,8 @@ const IMAGE: u32 = CP_MASK;
 /// Unreferenced images are collected at the latest when they reach this size.
 const IMAGE_SLACK: usize = 16 << 20;
 const IMAGE_MAX: usize = 128 << 20;
+/// Number of hyperlinks that triggers the first collection.
+const LINK_LIMIT: usize = 4096;
 
 // Cell::fg / Cell::bg layout: 24 bit value, 2 bit kind, flags (fg only).
 pub const KIND: u32 = 3 << 24;
@@ -38,6 +40,8 @@ pub struct Cell {
     pub ch: u32,
     pub fg: u32,
     pub bg: u32,
+    /// Key into Term::links, 0 for none.
+    pub link: u32,
 }
 
 impl Cell {
@@ -49,6 +53,8 @@ impl Cell {
 pub struct Row {
     pub cells: Vec<Cell>,
     pub wrapped: bool,
+    /// A shell prompt starts here (OSC 133).
+    prompt: bool,
     pub stamp: u64,
     /// Cells from here on are known to be default cells.
     occ: usize,
@@ -64,6 +70,11 @@ impl Row {
             self.occ = self.cells.len();
         }
         self.wrapped = false;
+        self.prompt = false;
+    }
+
+    fn flags(&self) -> u8 {
+        self.wrapped as u8 * WRAPPED | self.prompt as u8 * PROMPT
     }
 }
 
@@ -150,22 +161,37 @@ impl Sel {
 }
 
 // ---- scrollback line packing ----
-// [flags: 1 wrapped, 2 has images][len lo][len hi] then UTF-8 text with escapes:
+// [flags: WRAPPED | HAS_IMAGE | ...][len lo][len hi] then UTF-8 text with escapes:
 //   0x00 fg(4) bg(4) pen(1)  attribute change
 //   0x01                      empty cell
 //   0x02 idx(4)               grapheme cell
 //   0x03                      next cell is double width
+//   0x05 link(4)              hyperlink change
 //   0x04 id(4) pos(4) n(2)    n image cells in consecutive columns
 
 pub type Packed = Box<[u8]>;
 
-fn pack(cells: &[Cell], wrapped: bool, buf: &mut Vec<u8>) -> Packed {
+/// Length of the prefix whose items all satisfy `ok`. Checks blocks without branching
+/// so that the compiler can use SIMD instructions.
+#[inline(always)]
+fn run_len<T>(items: &[T], ok: impl Fn(&T) -> bool) -> usize {
+    const N: usize = 16;
+    let blocks = items.chunks_exact(N).take_while(|b| b.iter().fold(true, |a, i| a & ok(i))).count() * N;
+    blocks + items[blocks..].iter().take_while(|i| ok(i)).count()
+}
+
+const WRAPPED: u8 = 1;
+const HAS_IMAGE: u8 = 2;
+const HAS_LINK: u8 = 4;
+const PROMPT: u8 = 8;
+
+fn pack(cells: &[Cell], flags: u8, buf: &mut Vec<u8>) -> Packed {
     let blank = Cell::default();
     let len = cells.iter().rposition(|c| *c != blank).map_or(0, |i| i + 1);
     buf.clear();
-    buf.push(wrapped as u8);
+    buf.push(flags);
     buf.extend_from_slice(&(len as u16).to_le_bytes());
-    let (mut fg, mut bg, mut pen) = (0, 0, 0);
+    let (mut fg, mut bg, mut pen, mut link) = (0, 0, 0, 0);
     let mut i = 0;
     while i < len {
         let c = &cells[i];
@@ -177,7 +203,7 @@ fn pack(cells: &[Cell], wrapped: bool, buf: &mut Vec<u8>) -> Packed {
             let run = cells[i..len].iter().zip(1..).take_while(|(n, k)| n.is_image() && n.fg == c.fg && n.bg == c.bg + k);
             let n = run.count();
             i += n;
-            buf[0] |= 2;
+            buf[0] |= HAS_IMAGE;
             buf.push(4);
             buf.extend_from_slice(&c.fg.to_le_bytes());
             buf.extend_from_slice(&c.bg.to_le_bytes());
@@ -191,6 +217,23 @@ fn pack(cells: &[Cell], wrapped: bool, buf: &mut Vec<u8>) -> Packed {
             buf.extend_from_slice(&bg.to_le_bytes());
             buf.push((pen >> 24) as u8);
         }
+        if c.link != link {
+            link = c.link;
+            buf[0] |= HAS_LINK;
+            buf.push(5);
+            buf.extend_from_slice(&link.to_le_bytes());
+        }
+        // Most text is ASCII with constant attributes: copy such runs in one go.
+        let plain = |c: &Cell| {
+            ((c.ch ^ pen).wrapping_sub(0x20) < 0x60) & ((c.fg ^ fg) | (c.bg ^ bg) | (c.link ^ link) == 0)
+        };
+        if plain(c) {
+            let rest = &cells[i..len];
+            let n = run_len(rest, plain);
+            buf.extend(cells[i - 1..i + n].iter().map(|c| c.ch as u8));
+            i += n;
+            continue;
+        }
         if c.ch & WIDE != 0 {
             buf.push(3);
         }
@@ -200,8 +243,6 @@ fn pack(cells: &[Cell], wrapped: bool, buf: &mut Vec<u8>) -> Packed {
             buf.extend_from_slice(&cp.to_le_bytes());
         } else if cp < 0x20 {
             buf.push(1);
-        } else if cp < 0x80 {
-            buf.push(cp as u8);
         } else {
             let mut b = [0; 4];
             let s = char::from_u32(cp).unwrap_or(' ').encode_utf8(&mut b);
@@ -216,7 +257,7 @@ fn packed_len(p: &[u8]) -> usize {
 }
 
 fn unpack(p: &[u8], out: &mut Vec<Cell>) -> bool {
-    let (mut fg, mut bg, mut pen, mut wide) = (0, 0, 0, 0);
+    let (mut fg, mut bg, mut pen, mut wide, mut link) = (0, 0, 0, 0, 0);
     let mut i = 3;
     let u32at = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
     while i < p.len() {
@@ -237,8 +278,13 @@ fn unpack(p: &[u8], out: &mut Vec<Cell>) -> bool {
             4 => {
                 let (id, pos) = (u32at(i + 1), u32at(i + 5));
                 let n = u16::from_le_bytes([p[i + 9], p[i + 10]]) as u32;
-                out.extend((0..n).map(|k| Cell { ch: IMAGE, fg: id, bg: pos + k }));
+                out.extend((0..n).map(|k| Cell { ch: IMAGE, fg: id, bg: pos + k, link: 0 }));
                 i += 11;
+                continue;
+            }
+            5 => {
+                link = u32at(i + 1);
+                i += 5;
                 continue;
             }
             1 => {
@@ -264,13 +310,13 @@ fn unpack(p: &[u8], out: &mut Vec<Cell>) -> bool {
                 v
             }
         };
-        out.push(Cell { ch: cp | pen | wide, fg, bg });
+        out.push(Cell { ch: cp | pen | wide, fg, bg, link });
         if wide != 0 {
-            out.push(Cell { ch: SPACER | pen, fg, bg });
+            out.push(Cell { ch: SPACER | pen, fg, bg, link });
             wide = 0;
         }
     }
-    p[0] & 1 != 0
+    p[0] & WRAPPED != 0
 }
 
 pub struct Term {
@@ -311,6 +357,10 @@ pub struct Term {
     sixel: Option<Box<Decoder>>,
     sixel_scroll: bool,
     sixel_right: bool,
+    links: HashMap<u32, Box<str>>,
+    link_ids: HashMap<Box<str>, u32>,
+    next_link: u32,
+    link_limit: usize,
     pub images: HashMap<u32, Image>,
     next_image: u32,
     /// Bytes added since the last collection, and bytes alive after it.
@@ -320,7 +370,7 @@ pub struct Term {
 }
 
 fn blank_rows(rows: usize, cols: usize, stamp: u64) -> Vec<Row> {
-    (0..rows).map(|_| Row { cells: vec![Cell::default(); cols], wrapped: false, stamp, occ: 0 }).collect()
+    (0..rows).map(|_| Row { cells: vec![Cell::default(); cols], wrapped: false, prompt: false, stamp, occ: 0 }).collect()
 }
 
 /// If the boundary at `at` cuts a double width character in half, blank it.
@@ -369,6 +419,10 @@ impl Term {
             sixel: None,
             sixel_scroll: true,
             sixel_right: false,
+            links: HashMap::new(),
+            link_ids: HashMap::new(),
+            next_link: 0,
+            link_limit: LINK_LIMIT,
             images: HashMap::new(),
             next_image: 0,
             image_new: 0,
@@ -509,44 +563,85 @@ impl Term {
         }
         Sel { a: (line, l), b: (line, r), kind: SelKind::Char }
     }
-    /// The http(s) URL under a position, following soft wraps.
-    pub fn url_at(&self, line: u64, col: usize) -> Option<String> {
+    /// Text of the logical line that contains `line`, one char per cell, and its first line.
+    fn logical_line(&self, line: u64) -> (u64, Vec<char>) {
         let (mut cells, mut first) = (Vec::new(), line);
         while first > self.first_line() && line - first < 20 && self.line_cells(first - 1, &mut cells) {
             first -= 1;
         }
-        let (mut text, mut at, mut l) = (Vec::new(), 0, first);
+        let (mut text, mut l) = (Vec::new(), first);
         loop {
             let wrapped = self.line_cells(l, &mut cells);
-            if l == line {
-                at = text.len() + col;
-            }
             text.extend(cells.iter().map(|c| {
                 if c.ch & (GRAPHEME | SPACER) != 0 { ' ' } else { char::from_u32(c.ch & CP_MASK).unwrap_or(' ') }
             }));
             l += 1;
             if !wrapped || l > self.last_line() || l - first > 40 {
-                break;
+                return (first, text);
             }
         }
-        let ok = |c: char| c.is_ascii_graphic() && !"\"<>`{}|\\^".contains(c);
-        if !ok(*text.get(at)?) {
-            return None;
+    }
+    pub fn has_links(&self) -> bool {
+        !self.links.is_empty()
+    }
+    /// Target of the OSC 8 hyperlink at a position.
+    pub fn hyperlink_at(&self, line: u64, col: usize) -> Option<&str> {
+        let mut cells = Vec::new();
+        self.line_cells(line, &mut cells);
+        self.links.get(&cells.get(col)?.link).map(|s| &**s)
+    }
+    /// The hyperlink or plain http(s) URL at a position.
+    pub fn url_at(&self, line: u64, col: usize) -> Option<String> {
+        if let Some(u) = self.hyperlink_at(line, col) {
+            return Some(u.into());
         }
-        let s = text[..at].iter().rposition(|c| !ok(*c)).map_or(0, |i| i + 1);
-        let e = text[at..].iter().position(|c| !ok(*c)).map_or(text.len(), |i| at + i);
-        let tok: String = text[s..e].iter().collect();
-        let i = tok.find("https://").or_else(|| tok.find("http://"))?;
-        if at - s < i {
-            return None;
+        let (first, text) = self.logical_line(line);
+        let at = (line - first) as usize * self.cols + col;
+        let (s, e) = find_urls(&text).into_iter().find(|u| u.0 <= at && at < u.1)?;
+        Some(text[s..e].iter().collect())
+    }
+    /// Start and target of every link in the visible part, top to bottom.
+    pub fn visible_urls(&self) -> Vec<(u64, usize, String)> {
+        let (top, bot) = (self.view_line(0), self.view_line(self.rows - 1));
+        let (mut out, mut cells) = (Vec::new(), Vec::new());
+        let (mut last_link, mut continued) = (0, false);
+        for line in top..=bot {
+            let start = out.len();
+            let wrapped = self.line_cells(line, &mut cells);
+            for (col, c) in cells.iter().enumerate() {
+                if c.link != last_link {
+                    last_link = c.link;
+                    if let Some(u) = self.links.get(&c.link) {
+                        out.push((line, col, u.to_string()));
+                    }
+                }
+            }
+            if !std::mem::replace(&mut continued, wrapped) {
+                let (first, text) = self.logical_line(line);
+                for (s, e) in find_urls(&text) {
+                    if first + ((e - 1) / self.cols) as u64 >= top {
+                        let l = first + (s / self.cols) as u64;
+                        let (l, col) = if l < top { (top, 0) } else { (l, s % self.cols) };
+                        if l <= bot && self.hyperlink_at(l, col).is_none() {
+                            out.push((l, col, text[s..e].iter().collect()));
+                        }
+                    }
+                }
+            }
+            out[start..].sort_by_key(|u| (u.0, u.1));
         }
-        let mut u = tok[i..].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
-        while (u.ends_with(')') && u.matches(')').count() > u.matches('(').count())
-            || (u.ends_with(']') && u.matches(']').count() > u.matches('[').count())
-        {
-            u = &u[..u.len() - 1];
-        }
-        Some(u.to_string())
+        out
+    }
+    /// The closest prompt line before or after `from`.
+    pub fn prompt_near(&self, from: u64, forward: bool) -> Option<u64> {
+        let is_prompt = |l: &u64| {
+            let i = (l - self.evicted) as usize;
+            match self.sb.get(i) {
+                Some(p) => p[0] & PROMPT != 0,
+                None => self.grid.rows[i - self.sb.len()].prompt,
+            }
+        };
+        if forward { (from + 1..=self.last_line()).find(is_prompt) } else { (self.first_line()..from).rev().find(is_prompt) }
     }
 
     pub fn set_palette(&mut self, p: Rc<Palette>) {
@@ -622,7 +717,7 @@ impl Term {
         let sb_len = self.sb.len();
         let mut lines = std::mem::take(&mut self.sb);
         for r in &g.rows[..=used] {
-            lines.push_back(pack(&r.cells, r.wrapped, &mut self.scratch));
+            lines.push_back(pack(&r.cells, r.flags(), &mut self.scratch));
         }
         // Positions to carry over: top of the screen and the cursor.
         let mut marks = [(sb_len, 0), (sb_len + g.cur.row, g.cur.col)];
@@ -645,6 +740,7 @@ impl Term {
                     continue;
                 }
                 buf.clear();
+                let mut prompt = first[0] & PROMPT;
                 let mut pos = [None; 2];
                 let mut line = first;
                 loop {
@@ -681,7 +777,7 @@ impl Term {
                             }
                         }
                     }
-                    out.push_back(pack(&buf[p..e], !last, &mut self.scratch));
+                    out.push_back(pack(&buf[p..e], !last as u8 * WRAPPED | std::mem::take(&mut prompt), &mut self.scratch));
                     if last {
                         break;
                     }
@@ -699,10 +795,12 @@ impl Term {
         g.rows = (0..rows)
             .map(|_| {
                 let mut cells = Vec::with_capacity(cols);
-                let wrapped = screen.pop_front().is_some_and(|p| unpack(&p, &mut cells));
+                let line = screen.pop_front();
+                let prompt = line.as_ref().is_some_and(|p| p[0] & PROMPT != 0);
+                let wrapped = line.is_some_and(|p| unpack(&p, &mut cells));
                 split_wide(&mut cells, cols);
                 cells.resize(cols, blank);
-                Row { occ: cells.len(), cells, wrapped, stamp: self.clock }
+                Row { occ: cells.len(), cells, wrapped, prompt, stamp: self.clock }
             })
             .collect();
         g.cur.row = (cur.0 - top).min(rows - 1);
@@ -715,7 +813,7 @@ impl Term {
     // ---- editing primitives ----
 
     fn eraser(&self) -> Cell {
-        Cell { ch: 0, fg: 0, bg: self.grid.cur.pen.bg }
+        Cell { bg: self.grid.cur.pen.bg, ..Default::default() }
     }
 
     fn scroll_up(&mut self, top: usize, bot: usize, n: usize) {
@@ -723,7 +821,7 @@ impl Term {
         if top == 0 && self.main.is_none() && self.sb_limit > 0 {
             for i in 0..n {
                 let r = &self.grid.rows[i];
-                let p = pack(&r.cells[..r.occ], r.wrapped, &mut self.scratch);
+                let p = pack(&r.cells[..r.occ], r.flags(), &mut self.scratch);
                 if self.sb.len() >= self.sb_limit {
                     self.sb.pop_front();
                     self.evicted += 1;
@@ -781,6 +879,7 @@ impl Term {
         }
         if to == r.cells.len() {
             r.wrapped = false;
+            r.prompt &= from > 0;
         }
         r.stamp = clock;
     }
@@ -881,14 +980,14 @@ impl Term {
     pub fn feed(&mut self, parser: &mut vte::Parser, mut data: &[u8]) {
         while !data.is_empty() {
             if self.ground {
-                let n = data.iter().position(|b| !(0x20..0x7f).contains(b)).unwrap_or(data.len());
+                let n = run_len(data, |b| b.wrapping_sub(0x20) < 0x5f);
                 if n > 0 {
                     self.put_ascii(&data[..n]);
                     data = &data[n..];
                     continue;
                 }
                 if data[0] >= 0x80 {
-                    let n = data.iter().position(|b| *b < 0x80).unwrap_or(data.len());
+                    let n = run_len(data, |b| *b >= 0x80);
                     let valid = match std::str::from_utf8(&data[..n]) {
                         Ok(t) => t,
                         Err(e) => std::str::from_utf8(&data[..e.valid_up_to()]).unwrap_or(""),
@@ -906,10 +1005,34 @@ impl Term {
                     continue;
                 }
             }
+            if self.ground {
+                if let Some(n) = self.feed_sgr(data) {
+                    data = &data[n..];
+                    continue;
+                }
+            }
             self.ground = false;
             let n = parser.advance_until_terminated(self, data);
             data = &data[n..];
         }
+    }
+
+    /// Shortcut for complete colour sequences (`ESC [ 1;31 m`), the most common ones by far.
+    fn feed_sgr(&mut self, data: &[u8]) -> Option<usize> {
+        let body = data.strip_prefix(b"\x1b[")?;
+        let (mut p, mut n) = ([0u16; 16], 0);
+        for (i, b) in body.iter().enumerate().take(64) {
+            match b {
+                b'0'..=b'9' => p[n] = p[n].saturating_mul(10).saturating_add((b - b'0') as u16),
+                b';' if n + 1 < p.len() => n += 1,
+                b'm' => {
+                    self.sgr(p[..=n].chunks(1));
+                    return Some(i + 3);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn put_ascii(&mut self, mut s: &[u8]) {
@@ -960,7 +1083,7 @@ impl Term {
             split_wide(&mut row.cells, col);
             split_wide(&mut row.cells, end);
             for (i, c) in row.cells[col..end].iter_mut().enumerate() {
-                *c = Cell { ch: IMAGE, fg: id, bg: (r as u32) << 16 | i as u32 };
+                *c = Cell { ch: IMAGE, fg: id, bg: (r as u32) << 16 | i as u32, link: 0 };
             }
             row.occ = row.occ.max(end);
             row.wrapped &= end < self.cols;
@@ -985,22 +1108,45 @@ impl Term {
         }
     }
 
+    /// All non-zero values of `f` over every cell; `flag` marks the scrollback lines to look at.
+    fn collect(&self, flag: u8, f: impl Fn(&Cell) -> u32) -> HashSet<u32> {
+        let (mut used, mut cells) = (HashSet::new(), Vec::new());
+        let grids = [Some(&self.grid), self.main.as_ref()];
+        for r in grids.into_iter().flatten().flat_map(|g| &g.rows) {
+            used.extend(r.cells[..r.occ].iter().map(&f).filter(|v| *v != 0));
+        }
+        for p in self.sb.iter().filter(|p| p[0] & flag != 0) {
+            cells.clear();
+            unpack(p, &mut cells);
+            used.extend(cells.iter().map(&f).filter(|v| *v != 0));
+        }
+        used
+    }
+
+    /// OSC 8: `key` identifies the link, links with the same key belong together.
+    fn set_link(&mut self, key: String, uri: &str) {
+        if let Some(id) = self.link_ids.get(key.as_str()) {
+            self.grid.cur.pen.link = *id;
+            return;
+        }
+        if self.links.len() >= self.link_limit {
+            let used = self.collect(HAS_LINK, |c| c.link);
+            self.links.retain(|id, _| used.contains(id));
+            self.link_ids.retain(|_, id| used.contains(id));
+            self.link_limit = LINK_LIMIT.max(self.links.len() * 2);
+        }
+        self.next_link = self.next_link.wrapping_add(1).max(1);
+        self.links.insert(self.next_link, uri.into());
+        self.link_ids.insert(key.into(), self.next_link);
+        self.grid.cur.pen.link = self.next_link;
+    }
+
     /// Free images that no cell refers to any more.
     pub fn collect_images(&mut self) {
         if self.images.is_empty() {
             return;
         }
-        let mut used = HashSet::new();
-        let mut cells = Vec::new();
-        let grids = [Some(&self.grid), self.main.as_ref()];
-        for r in grids.into_iter().flatten().flat_map(|g| &g.rows) {
-            used.extend(r.cells[..r.occ].iter().filter(|c| c.is_image()).map(|c| c.fg));
-        }
-        for p in self.sb.iter().filter(|p| p[0] & 2 != 0) {
-            cells.clear();
-            unpack(p, &mut cells);
-            used.extend(cells.iter().filter(|c| c.is_image()).map(|c| c.fg));
-        }
+        let used = self.collect(HAS_IMAGE, |c| if c.is_image() { c.fg } else { 0 });
         self.images.retain(|id, _| used.contains(id));
         self.image_live = self.images.values().map(Image::bytes).sum();
         self.image_new = 0;
@@ -1124,12 +1270,11 @@ impl Term {
         if self.mode & bit != 0 { 1 } else { 2 }
     }
 
-    fn sgr(&mut self, params: &vte::Params) {
+    fn sgr<'a>(&mut self, mut it: impl Iterator<Item = &'a [u16]>) {
         let mut pen = self.grid.cur.pen;
-        let mut it = params.iter();
         while let Some(p) = it.next() {
             match p[0] {
-                0 => pen = Cell::default(),
+                0 => pen = Cell { link: pen.link, ..Default::default() },
                 1 => pen.fg |= BOLD,
                 2 => pen.fg |= DIM,
                 3 => pen.fg |= ITALIC,
@@ -1237,6 +1382,44 @@ impl Term {
     }
 }
 
+/// Index ranges of http(s) URLs, without trailing punctuation and unbalanced brackets.
+fn find_urls(text: &[char]) -> Vec<(usize, usize)> {
+    let ok = |c: &char| c.is_ascii_graphic() && !"\"<>`{}|\\^".contains(*c);
+    let starts = |i: usize, s: &str| text[i..].iter().copied().take(s.len()).eq(s.chars());
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < text.len() {
+        let n = if text[i] != 'h' {
+            0
+        } else if starts(i, "https://") {
+            8
+        } else if starts(i, "http://") {
+            7
+        } else {
+            0
+        };
+        if n == 0 {
+            i += 1;
+            continue;
+        }
+        let mut e = text[i..].iter().position(|c| !ok(c)).map_or(text.len(), |k| i + k);
+        let next = e;
+        let count = |e: usize, c: char| text[i..e].iter().filter(|x| **x == c).count();
+        while e > i + n {
+            match text[e - 1] {
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' => e -= 1,
+                ')' if count(e, ')') > count(e, '(') => e -= 1,
+                ']' if count(e, ']') > count(e, '[') => e -= 1,
+                _ => break,
+            }
+        }
+        if e > i + n {
+            out.push((i, e));
+        }
+        i = next;
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum Slot {
     Index(usize),
@@ -1287,7 +1470,7 @@ pub fn b64_decode(s: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let (mut out, mut i) = (Vec::new(), 0);
     while i < b.len() {
@@ -1475,7 +1658,7 @@ impl vte::Perform for Term {
                 let s = self.query_mode(private, raw(0));
                 self.reply(format!("\x1b[{}{};{s}$y", if private { "?" } else { "" }, raw(0)));
             }
-            ([], 'm') => self.sgr(params),
+            ([], 'm') => self.sgr(params.iter()),
             ([b'>'], 'm') => {
                 if raw(0) == 4 {
                     self.modify_other = raw(1) as u8;
@@ -1596,7 +1779,7 @@ impl vte::Perform for Term {
             ([b')'], c) => self.grid.cur.charsets[1] = c == b'0',
             ([b'#'], b'8') => {
                 for r in &mut self.grid.rows {
-                    r.cells.fill(Cell { ch: 'E' as u32, fg: 0, bg: 0 });
+                    r.cells.fill(Cell { ch: 'E' as u32, ..Default::default() });
                     r.occ = r.cells.len();
                     r.stamp = self.clock;
                 }
@@ -1626,6 +1809,21 @@ impl vte::Perform for Term {
                 if let Some(p) = s.strip_prefix("file://").and_then(|p| p.find('/').map(|i| &p[i..])) {
                     self.cwd = Some(percent_decode(p));
                 }
+            }
+            b"8" => {
+                let uri: Vec<_> = params.iter().skip(2).map(|p| String::from_utf8_lossy(p)).collect();
+                let uri: String = uri.join(";").chars().filter(|c| !c.is_control()).collect();
+                if uri.is_empty() || uri.len() > 4096 {
+                    self.grid.cur.pen.link = 0;
+                } else {
+                    let attrs = arg(1);
+                    let id = attrs.split(':').find_map(|a| a.strip_prefix("id=")).unwrap_or("");
+                    self.set_link(format!("{id}\0{uri}"), &uri);
+                }
+            }
+            b"133" if arg(1) == "A" => {
+                let row = self.grid.cur.row;
+                self.grid.rows[row].prompt = true;
             }
             b"10" => self.osc_color("10", Slot::Fg, &arg(1), st),
             b"11" => self.osc_color("11", Slot::Bg, &arg(1), st),
@@ -1781,6 +1979,52 @@ mod tests {
     }
 
     #[test]
+    fn run_lengths() {
+        assert_eq!([0, 15, 16, 17, 40].map(|n| run_len(&vec![1; n], |i| *i == 1)), [0, 15, 16, 17, 40]);
+        assert_eq!(run_len(&[1, 1, 0, 1], |i| *i == 1), 2);
+    }
+
+    #[test]
+    fn hyperlinks() {
+        let mut t = term(12, 4);
+        t.link_limit = 3;
+        feed(&mut t, "\x1b]8;;https://a.b/;x\x1b\\on\x1b[1me\x1b[0m!\x1b]8;;\x1b\\ two\r\nhttps://c.d/efgh.\r\n");
+        assert_eq!(t.url_at(0, 3).as_deref(), Some("https://a.b/;x"));
+        assert_eq!(t.url_at(0, 5), None);
+        let u = t.visible_urls();
+        assert_eq!(u, [(0, 0, "https://a.b/;x".into()), (1, 0, "https://c.d/efgh".into())]);
+        feed(&mut t, "\n\n\n\n");
+        assert_eq!(t.hyperlink_at(0, 0), Some("https://a.b/;x"));
+        // Links that are gone from the buffer are dropped, others survive.
+        for i in 0..50 {
+            feed(&mut t, &format!("\r\x1b]8;;x:{i}\x07z"));
+        }
+        assert!(t.links.len() <= 4096 && t.links.len() == t.link_ids.len());
+        assert_eq!(t.hyperlink_at(0, 0), Some("https://a.b/;x"));
+        assert_eq!(t.hyperlink_at(t.last_line(), 0), Some("x:49"));
+    }
+
+    #[test]
+    fn prompts() {
+        let mut t = term(10, 3);
+        feed(&mut t, "\x1b]133;A\x07$ one two three\r\n1\r\n2\r\n\x1b]133;A\x07$ \r\n3\r\n4\r\n\x1b]133;A\x07$ ");
+        let all = |t: &Term| {
+            let (mut v, mut l) = (Vec::new(), t.last_line() + 1);
+            while let Some(p) = t.prompt_near(l, false) {
+                v.push(line(t, p));
+                l = p;
+            }
+            v
+        };
+        assert_eq!(all(&t), ["$", "$", "$ one two"]);
+        t.resize(5, 3);
+        assert_eq!(all(&t), ["$", "$", "$ one"]);
+        t.resize(20, 3);
+        assert_eq!(all(&t), ["$", "$", "$ one two three"]);
+        assert_eq!(t.prompt_near(0, true), Some(3));
+    }
+
+    #[test]
     fn images() {
         // 3 columns by 2 rows with 8x16 cells.
         let img = "\x1bP7;1q\"1;1;20;20#1;2;100;0;0!20~-!20~-!20~-!20B\x1b\\";
@@ -1850,7 +2094,9 @@ mod tests {
         slow.sb_limit = 50;
         let (mut p, mut sp) = (vte::Parser::new(), vte::Parser::new());
         for _ in 0..60_000 {
-            let s = match rnd() % 13 {
+            let s = match rnd() % 15 {
+                14 => format!("\x1b[{};{}8;{};{};{};3m", ["", "0", "1;7", "4:3"][rnd() % 4], 3 + rnd() % 3, 2 + 3 * (rnd() % 2), rnd() % 300, rnd() % 70000),
+                13 => ["\x1b]8;;http://a\x1b\\", "\x1b]8;id=x;b:c;d\x07", "\x1b]8;;\x07", "\x1b]133;A\x07"][rnd() % 4].to_string(),
                 12 => format!("\x1bP{};1q\"1;1#1!{}~-!9~\x1b\\", rnd() % 9, rnd() % 200),
                 0..=3 => ["日本", "a", "xyz abcdefghijklmnop", "\u{3099}", "👍", "é", "\u{301}", "\u{7f}\u{85}"][rnd() % 8].to_string(),
                 4 => ["\r\n", "\n", "\t", "\x08", "\r"][rnd() % 5].to_string(),
@@ -1874,7 +2120,7 @@ mod tests {
             }
             assert_eq!((t.cursor(), &t.sb, t.evicted), (slow.cursor(), &slow.sb, slow.evicted), "{s:?}");
             for (a, b) in t.grid.rows.iter().zip(&slow.grid.rows) {
-                assert!(a.cells == b.cells && a.wrapped == b.wrapped, "{s:?}");
+                assert!(a.cells == b.cells && a.flags() == b.flags(), "{s:?}");
                 assert!(a.cells[a.occ..].iter().all(|c| *c == Cell::default()));
             }
             let c = t.cursor();

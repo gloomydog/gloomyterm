@@ -40,6 +40,9 @@ pub enum Action {
     FontBigger,
     FontSmaller,
     FontReset,
+    ShowUrls,
+    PromptPrev,
+    PromptNext,
     Fullscreen,
     NewWindow,
     Reload,
@@ -50,7 +53,7 @@ impl Action {
     /// Actions that may repeat while the key is held or, after the prefix, be pressed again.
     pub fn repeats(self) -> bool {
         use Action::*;
-        matches!(self, Resize(..) | PageUp | PageDown | FontBigger | FontSmaller)
+        matches!(self, Resize(..) | PromptPrev | PromptNext | PageUp | PageDown | FontBigger | FontSmaller)
     }
 
     fn parse(s: &str) -> Option<Action> {
@@ -97,6 +100,9 @@ impl Action {
             "font-bigger" => FontBigger,
             "font-smaller" => FontSmaller,
             "font-reset" => FontReset,
+            "show-urls" => ShowUrls,
+            "prompt-prev" => PromptPrev,
+            "prompt-next" => PromptNext,
             "fullscreen" => Fullscreen,
             "new-window" => NewWindow,
             "reload" => Reload,
@@ -205,6 +211,7 @@ Tab=last-tab
 [=copy-mode
 /=search
 ]=paste
+u=show-urls
 r=reload
 ";
 
@@ -228,6 +235,9 @@ Ctrl+Shift+c=copy
 Ctrl+Shift+v=paste
 Shift+Insert=paste-primary
 Ctrl+Shift+r=search
+Ctrl+Shift+o=show-urls
+Ctrl+Shift+z=prompt-prev
+Ctrl+Shift+x=prompt-next
 Ctrl+Shift+n=new-window
 Shift+Page_Up=page-up
 Shift+Page_Down=page-down

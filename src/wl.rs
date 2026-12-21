@@ -93,13 +93,32 @@ struct TextInput {
     commit: String,
 }
 
-/// An offer and whether it contains text we can read.
+/// An offer and the best text type it has.
 type Offer<T> = (T, Option<String>);
+
+const URI_LIST: &str = "text/uri-list";
+
+/// A drag from another program that is over the window.
+struct Dragged {
+    offer: wl_data_offer::WlDataOffer,
+    mime: Option<String>,
+    accepted: bool,
+}
+
+struct Reading {
+    fd: OwnedFd,
+    data: Vec<u8>,
+    pane: PaneId,
+    drop: Option<Dragged>,
+}
 
 #[derive(Default)]
 struct Selections {
     device: Option<wl_data_device::WlDataDevice>,
     offers: Vec<Offer<wl_data_offer::WlDataOffer>>,
+    /// Offers that contain a list of files.
+    uri_offers: Vec<wl_data_offer::WlDataOffer>,
+    drop: Option<Dragged>,
     current: Option<Offer<wl_data_offer::WlDataOffer>>,
     pdevice: Option<ZwpPrimarySelectionDeviceV1>,
     poffers: Vec<Offer<ZwpPrimarySelectionOfferV1>>,
@@ -133,7 +152,7 @@ struct Wl {
     frame_pending: bool,
     buffers: Vec<Buffer>,
     title: String,
-    reading: Vec<(OwnedFd, Vec<u8>, PaneId)>,
+    reading: Vec<Reading>,
     writing: Vec<(OwnedFd, Rc<Vec<u8>>, usize)>,
 }
 
@@ -144,6 +163,16 @@ fn better_mime(old: &mut Option<String>, new: String) {
     if rank(&new) < old.as_deref().map_or(99, rank) {
         *old = Some(new);
     }
+}
+
+/// A pipe whose read end does not block.
+fn pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut p = [0; 2];
+    if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    set_nonblock(p[0]);
+    unsafe { Some((OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1]))) }
 }
 
 fn set_nonblock(fd: RawFd) {
@@ -245,7 +274,7 @@ pub fn run(cfg: PathBuf, dir: Option<String>, cmd: Vec<String>) -> Result<(), St
             add(if p.eof { -1 } else { p.pty.master.as_raw_fd() }, libc::POLLIN | out);
             add(p.pty.pidfd.as_raw_fd(), libc::POLLIN);
         }
-        w.reading.iter().for_each(|r| add(r.0.as_raw_fd(), libc::POLLIN));
+        w.reading.iter().for_each(|r| add(r.fd.as_raw_fd(), libc::POLLIN));
         w.writing.iter().for_each(|r| add(r.0.as_raw_fd(), libc::POLLOUT));
 
         let ts = deadline.map(|d| {
@@ -293,12 +322,25 @@ pub fn run(cfg: PathBuf, dir: Option<String>, cmd: Vec<String>) -> Result<(), St
         }
         for i in (0..nr).rev().filter(|i| ready(*i)) {
             let r = &mut w.reading[i];
-            let n = unsafe { libc::read(r.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            let n = unsafe { libc::read(r.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
-                r.1.extend_from_slice(&buf[..n as usize]);
+                r.data.extend_from_slice(&buf[..n as usize]);
             } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
-                let (_, data, pane) = w.reading.remove(i);
-                w.app.paste(pane, &data);
+                let r = w.reading.remove(i);
+                match r.drop {
+                    Some(d) => {
+                        if d.mime.as_deref() == Some(URI_LIST) {
+                            w.app.paste_uris(r.pane, &r.data);
+                        } else {
+                            w.app.paste(r.pane, &r.data);
+                        }
+                        if d.offer.version() >= 3 {
+                            d.offer.finish();
+                        }
+                        d.offer.destroy();
+                    }
+                    None => w.app.paste(r.pane, &r.data),
+                }
             }
         }
     }
@@ -401,18 +443,13 @@ impl Wl {
                 }
             }
             Request::Paste(id, primary) => {
-                let mut p = [0; 2];
-                if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-                    return;
-                }
-                let (r, w) = unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) };
-                set_nonblock(p[0]);
+                let Some((r, w)) = pipe() else { return };
                 match (primary, &self.sel.current, &self.sel.pcurrent) {
                     (false, Some((o, Some(m))), _) => o.receive(m.clone(), w.as_fd()),
                     (true, _, Some((o, Some(m)))) => o.receive(m.clone(), w.as_fd()),
                     _ => return,
                 }
-                self.reading.push((r, Vec::new(), id));
+                self.reading.push(Reading { fd: r, data: Vec::new(), pane: id, drop: None });
             }
             Request::Fullscreen if self.fullscreen => self.toplevel.unset_fullscreen(),
             Request::Fullscreen => self.toplevel.set_fullscreen(None),
@@ -754,6 +791,7 @@ dispatch!(wl_pointer::WlPointer, |s, _, e| match e {
         s.pointer_at(surface_x, surface_y);
         s.update_shape();
     }
+    wl_pointer::Event::Leave { .. } => s.app.pointer_left(),
     wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
         s.pointer_at(surface_x, surface_y);
         let m = s.mods();
@@ -806,12 +844,44 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for Wl {
             wl_data_device::Event::DataOffer { id } => s.sel.offers.push((id, None)),
             wl_data_device::Event::Selection { id } => {
                 let new = id.and_then(|id| s.sel.offers.iter().position(|o| o.0 == id).map(|i| s.sel.offers.remove(i)));
+                s.sel.uri_offers.clear();
                 if let Some(old) = std::mem::replace(&mut s.sel.current, new) {
                     old.0.destroy();
                 }
             }
-            // Drag and drop is not supported; forget its offers.
-            wl_data_device::Event::Leave => s.sel.offers.drain(..).for_each(|o| o.0.destroy()),
+            wl_data_device::Event::Enter { serial, x, y, id: Some(id), .. } => {
+                let Some(i) = s.sel.offers.iter().position(|o| o.0 == id) else { return };
+                let (offer, text) = s.sel.offers.remove(i);
+                let uris = s.sel.uri_offers.contains(&offer);
+                s.sel.uri_offers.clear();
+                let mime = if uris { Some(URI_LIST.to_string()) } else { text };
+                offer.accept(serial, mime.clone());
+                let mut accepted = mime.is_some();
+                if offer.version() >= 3 {
+                    use wl_data_device_manager::DndAction as A;
+                    let a = if accepted { A::Copy } else { A::None };
+                    offer.set_actions(a, a);
+                    accepted = false; // until the compositor confirms an action
+                }
+                s.pointer_at(x, y);
+                s.sel.drop = Some(Dragged { offer, mime, accepted });
+            }
+            wl_data_device::Event::Motion { x, y, .. } => s.pointer_at(x, y),
+            wl_data_device::Event::Leave => {
+                if let Some(d) = s.sel.drop.take() {
+                    d.offer.destroy();
+                }
+            }
+            wl_data_device::Event::Drop => {
+                let Some(d) = s.sel.drop.take() else { return };
+                match (&d.mime, d.accepted, s.app.drop_target(), pipe()) {
+                    (Some(m), true, Some(pane), Some((r, w))) => {
+                        d.offer.receive(m.clone(), w.as_fd());
+                        s.reading.push(Reading { fd: r, data: Vec::new(), pane, drop: Some(d) });
+                    }
+                    _ => d.offer.destroy(),
+                }
+            }
             _ => {}
         }
     }
@@ -820,10 +890,21 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for Wl {
     ]);
 }
 
-dispatch!(wl_data_offer::WlDataOffer, |s, o, e| if let wl_data_offer::Event::Offer { mime_type } = e {
-    if let Some(x) = s.sel.offers.iter_mut().find(|x| x.0 == *o) {
-        better_mime(&mut x.1, mime_type);
+dispatch!(wl_data_offer::WlDataOffer, |s, o, e| match e {
+    wl_data_offer::Event::Offer { mime_type } => {
+        if mime_type == URI_LIST {
+            s.sel.uri_offers.push(o.clone());
+        }
+        if let Some(x) = s.sel.offers.iter_mut().find(|x| x.0 == *o) {
+            better_mime(&mut x.1, mime_type);
+        }
     }
+    wl_data_offer::Event::Action { dnd_action } => {
+        if let Some(d) = s.sel.drop.as_mut().filter(|d| d.offer == *o) {
+            d.accepted = dnd_action == WEnum::Value(wl_data_device_manager::DndAction::Copy);
+        }
+    }
+    _ => {}
 });
 
 dispatch!(wl_data_source::WlDataSource, |s, src, e| match e {

@@ -8,6 +8,7 @@ Wayland専用の軽量タイリングターミナル。foot + tmux の環境を1
 - 分割、タブ、ズーム、viコピーモード、検索、ステータスバーを内蔵
 - text-input-v3 によるIME入力。プレフィックス中とコピーモード中はIMEを自動で切る
 - Sixelによる画像表示（`chafa` `img2sixel` `yazi` など）
+- OSC 8のリンク、URLをキーボードで開く機能、ファイルのドラッグ&ドロップ（パスを入力）
 - 小数スケール、クリップボード/プライマリ選択、OSC 52（書き込みのみ）、同期更新、kitty keyboard（flag 1）
 
 ## ビルド
@@ -41,6 +42,8 @@ Wayland専用の軽量タイリングターミナル。foot + tmux の環境を1
 | 入替 / 独立タブ化 / 配置の切替 | | `{` `}` / `!` / `Space` |
 | コピーモード / 検索 | `Ctrl+Shift+r`（検索） | `[` / `/` |
 | 貼り付け | `Ctrl+Shift+v` | `]` |
+| リンクにラベルを出して開く（`Shift`を押しながらでコピー） | `Ctrl+Shift+o` | `u` |
+| 前 / 次のプロンプトへ | `Ctrl+Shift+z` / `Ctrl+Shift+x` | |
 | 設定の再読み込み | | `r` |
 
 ほかに `Ctrl+Shift+c`、`Shift+PageUp/Down`、`Ctrl+plus/minus/0`、`Ctrl+Shift+n`、`Ctrl+クリック`（URLを開く）。
@@ -48,10 +51,17 @@ Wayland専用の軽量タイリングターミナル。foot + tmux の環境を1
 
 コピーモード: `h j k l w b e 0 ^ $ g g G H M L`、`Ctrl+u/d/b/f`、`v` `V` `Ctrl+v`、`o`、`y`/`Enter`、`/ ? n N`、`q`。
 
+## プロンプト間の移動
+
+シェルがプロンプトの位置を知らせる必要があります（OSC 133）。bashでは`~/.bashrc`の最後に次を足します。
+starshipを使っている場合も、`starship init`より後に置けば動きます。
+
+    PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}printf '\\e]133;A\\e\\\\'"
+
 ## 対応していないもの
 
 - tmuxのデタッチ/アタッチ。ウィンドウを閉じると中のプログラムも終わる
-- kitty / iTerm2 方式の画像、リガチャ、OSC 8のリンク、ドラッグ&ドロップ
+- kitty / iTerm2 方式の画像、リガチャ
 - サーバー側装飾の無いコンポジタ（GNOME）でのタイトルバー
 
 ## 構成

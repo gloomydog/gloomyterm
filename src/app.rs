@@ -67,6 +67,15 @@ enum Prompt {
     Search(String, bool),
 }
 
+/// Labels on every visible link, waiting for one to be typed.
+struct UrlMode {
+    pane: PaneId,
+    items: Vec<(String, u64, usize, String)>,
+    typed: String,
+}
+
+const LABELS: &[u8] = b"sadfjklewcmpgh";
+
 enum Drag {
     None,
     Border(Border),
@@ -109,6 +118,9 @@ pub struct App {
     pub preedit: String,
     prefix: bool,
     prefix_repeat: Option<Instant>,
+    urls: Option<UrlMode>,
+    /// Hyperlink under the pointer, shown in the bar.
+    hover: Option<String>,
     prompt: Option<Prompt>,
     search: (String, bool),
     pub mouse: (i32, i32),
@@ -120,6 +132,9 @@ pub struct App {
     pub dirty: bool,
     pub render_at: Option<Instant>,
     batch_start: Option<Instant>,
+    /// Visible output since the last frame, and when that was.
+    unseen: usize,
+    last_frame: Instant,
     pub names_at: Option<Instant>,
     pub requests: Vec<Request>,
     pub exit: bool,
@@ -127,6 +142,8 @@ pub struct App {
 }
 
 const MIN_CELLS: i32 = 2;
+/// Bytes per frame above which the frame rate is halved.
+const FLOOD: usize = 128 << 10;
 
 impl App {
     pub fn new(cfg_path: PathBuf, start_dir: Option<String>, command: Vec<String>) -> Result<App, String> {
@@ -159,6 +176,8 @@ impl App {
             preedit: String::new(),
             prefix: false,
             prefix_repeat: None,
+            urls: None,
+            hover: None,
             prompt: None,
             search: (String::new(), true),
             mouse: (0, 0),
@@ -170,6 +189,8 @@ impl App {
             dirty: true,
             render_at: None,
             batch_start: None,
+            unseen: 0,
+            last_frame: Instant::now(),
             names_at: None,
             requests: Vec::new(),
             exit: false,
@@ -199,7 +220,7 @@ impl App {
     pub fn wants_raw_keys(&self) -> bool {
         let id = self.tabs.get(self.tab).map(|t| t.active);
         self.prompt.is_none()
-            && (self.prefix || self.panes.iter().any(|p| Some(p.id) == id && p.copy.is_some()))
+            && (self.prefix || self.urls.is_some() || self.panes.iter().any(|p| Some(p.id) == id && p.copy.is_some()))
     }
 
     // ---- redraw scheduling ----
@@ -219,7 +240,12 @@ impl App {
             return;
         }
         let limit = self.batch_start.unwrap_or(now) + Duration::from_millis(4);
-        self.render_at = Some(limit.min(now + Duration::from_micros(500)));
+        let mut at = limit.min(now + Duration::from_micros(500));
+        if self.unseen > FLOOD {
+            // Text is rushing by far too fast to read, and drawing holds up its producer.
+            at = at.max(self.last_frame + Duration::from_millis(33));
+        }
+        self.render_at = Some(at);
     }
 
     /// End of a synchronized update that is holding back rendering, if any.
@@ -264,6 +290,7 @@ impl App {
         let y = if self.cfg.bar == BarPos::Top { bar } else { 0 };
         self.content = Rect { x: 0, y, w: self.size.0, h: (self.size.1 - bar).max(1) };
         self.layout_stamp = self.clock;
+        self.urls = None;
         self.redraw();
         self.visible.clear();
         self.borders.clear();
@@ -436,6 +463,7 @@ impl App {
 
     fn set_active(&mut self, id: PaneId) {
         let old = self.active_id();
+        self.close_urls();
         if old != id {
             self.focus_event(false);
             let t = &mut self.tabs[self.tab];
@@ -566,6 +594,7 @@ impl App {
             self.names_at = Some(Instant::now() + Duration::from_millis(300));
         }
         if visible {
+            self.unseen += data.len();
             self.redraw_batched();
         }
     }
@@ -583,6 +612,10 @@ impl App {
         if self.prompt.is_some() {
             self.prompt_key(ks, text, mods);
             return true;
+        }
+        if self.urls.is_some() {
+            self.url_key(ks, text, mods);
+            return false;
         }
         let key = Key::new(mods, ks);
         let lookup = |l: &[(Key, Action)]| l.iter().find(|b| b.0 == key).map(|b| b.1);
@@ -695,6 +728,108 @@ impl App {
             _ if mods & ALT == 0 => s.extend(text.chars().filter(|c| !c.is_control())),
             _ => {}
         }
+    }
+
+    fn show_urls(&mut self) {
+        let p = self.active();
+        let urls = p.term.visible_urls();
+        if urls.is_empty() {
+            self.message = Some("no links".into());
+            return;
+        }
+        p.term.touch_all();
+        let pane = p.id;
+        let n = LABELS.len();
+        let label = |i: usize| -> String {
+            let l = |i: usize| LABELS[i] as char;
+            if urls.len() <= n { l(i).into() } else { [l(i / n), l(i % n)].iter().collect() }
+        };
+        // The bottom links are usually the interesting ones; two letters cover 196 of them.
+        let labels: Vec<String> = (0..urls.len().min(n * n)).map(label).collect();
+        let items = labels.into_iter().zip(urls.into_iter().rev()).map(|(l, u)| (l, u.0, u.1, u.2)).collect();
+        self.urls = Some(UrlMode { pane, items, typed: String::new() });
+    }
+
+    fn close_urls(&mut self) {
+        if let Some(m) = self.urls.take() {
+            if let Some(p) = self.pane(m.pane) {
+                p.term.touch_all();
+            }
+            self.redraw();
+        }
+    }
+
+    fn url_key(&mut self, ks: u32, text: &str, mods: u8) {
+        let Some(m) = &mut self.urls else { return };
+        if keys::normalize(ks) == sym::BACKSPACE {
+            m.typed.pop();
+        } else {
+            m.typed.push_str(&text.to_ascii_lowercase());
+            let hit = m.items.iter().find(|i| i.0 == m.typed).map(|i| i.3.clone());
+            if hit.is_some() || mods & CTRL != 0 || !m.items.iter().any(|i| i.0.starts_with(&m.typed)) {
+                self.close_urls();
+            }
+            match hit {
+                Some(u) if mods & SHIFT != 0 => self.set_clipboard(Some(u), true),
+                Some(u) => self.open_url(&u),
+                None => {}
+            }
+        }
+        if let Some(id) = self.urls.as_ref().map(|m| m.pane) {
+            self.pane(id).into_iter().for_each(|p| p.term.touch_all());
+        }
+        self.redraw();
+    }
+
+    fn open_url(&mut self, url: &str) {
+        if !may_open(url) {
+            self.message = Some(format!("not opening {url}"));
+            return self.redraw();
+        }
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        spawn_detached(c);
+    }
+
+    fn jump_prompt(&mut self, forward: bool) {
+        let p = self.active();
+        let from = p.copy.as_ref().map_or(p.term.view_line(0), |c| c.line);
+        let to = p.term.prompt_near(from, forward);
+        match (&mut p.copy, to) {
+            (Some(c), Some(l)) => {
+                (c.line, c.col) = (l, 0);
+                c.sync(&mut p.term);
+                p.term.touch_all();
+            }
+            (None, Some(l)) => p.term.set_view(p.term.screen_line().saturating_sub(l) as usize),
+            (None, None) if forward => p.term.set_view(0),
+            _ => self.message = Some("no more prompts".into()),
+        }
+    }
+
+    /// Pane that receives something dropped at the pointer; it also gets the focus.
+    pub fn drop_target(&mut self) -> Option<PaneId> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let id = self.pane_under().unwrap_or(self.active_id());
+        if id != self.active_id() {
+            self.set_active(id);
+        }
+        Some(id)
+    }
+
+    /// Paste a text/uri-list as shell quoted paths.
+    pub fn paste_uris(&mut self, id: PaneId, data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        let items = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let out: String = items
+            .map(|l| match l.strip_prefix("file://").and_then(|p| p.find('/').map(|i| &p[i..])) {
+                Some(p) => shell_quote(&percent_decode(p)) + " ",
+                None => shell_quote(l) + " ",
+            })
+            .collect();
+        self.paste(id, out.as_bytes());
     }
 
     fn enter_copy(&mut self) {
@@ -875,6 +1010,9 @@ impl App {
                     spawn_detached(c);
                 }
             }
+            ShowUrls => self.show_urls(),
+            PromptPrev => self.jump_prompt(false),
+            PromptNext => self.jump_prompt(true),
             Reload => self.reload(),
             SendPrefix => {
                 if let Some(k) = self.cfg.prefix {
@@ -991,9 +1129,7 @@ impl App {
         match b {
             0 if mods & CTRL != 0 => {
                 if let Some(u) = p.term.url_at(pos.0, pos.1) {
-                    let mut c = std::process::Command::new("xdg-open");
-                    c.arg(u);
-                    spawn_detached(c);
+                    self.open_url(&u);
                 }
             }
             0 => {
@@ -1014,7 +1150,24 @@ impl App {
         }
     }
 
+    fn hovered_link(&self) -> Option<String> {
+        let id = self.pane_under()?;
+        let (row, col) = self.cell_at(id)?;
+        let p = self.panes.iter().find(|p| p.id == id).filter(|p| p.term.has_links())?;
+        p.term.hyperlink_at(p.term.view_line(row), col).map(String::from)
+    }
+
+    pub fn pointer_left(&mut self) {
+        self.mouse = (-1, -1);
+        if self.hover.is_some() {
+            self.redraw();
+        }
+    }
+
     pub fn motion(&mut self, mods: u8) {
+        if self.hovered_link() != self.hover {
+            self.redraw();
+        }
         match &self.drag {
             Drag::Border(b) => {
                 let b = b.clone();
@@ -1137,10 +1290,10 @@ impl App {
         let put = |cells: &mut Vec<Cell>, s: &str, fg: u32| {
             for c in s.chars() {
                 match unicode_width::UnicodeWidthChar::width(c) {
-                    Some(1) => cells.push(Cell { ch: c as u32, fg, bg }),
+                    Some(1) => cells.push(Cell { ch: c as u32, fg, bg, link: 0 }),
                     Some(2) => {
-                        cells.push(Cell { ch: c as u32 | WIDE, fg, bg });
-                        cells.push(Cell { ch: SPACER, fg, bg });
+                        cells.push(Cell { ch: c as u32 | WIDE, fg, bg, link: 0 });
+                        cells.push(Cell { ch: SPACER, fg, bg, link: 0 });
                     }
                     _ => {}
                 }
@@ -1181,6 +1334,13 @@ impl App {
                 right += &format!(" {}[{}/{}] ", if p.copy.is_some() { "COPY " } else { "" }, p.term.view, p.term.screen_line() - p.term.first_line());
             }
         }
+        if self.urls.is_some() {
+            right += " URL  Shift:copy ";
+        }
+        if let Some(u) = &self.hover {
+            let max = cols / 2;
+            right += &format!(" {}{} ", u.chars().take(max.saturating_sub(18)).collect::<String>(), if u.chars().count() > max.saturating_sub(18) { "…" } else { "" });
+        }
         if self.prefix {
             right += " PREFIX ";
         }
@@ -1191,7 +1351,7 @@ impl App {
         tail.iter_mut().take(mark).for_each(|c| c.fg = accent | BOLD);
         // Tabs keep at least half of the bar.
         tail.truncate(cols / 2);
-        let blank = Cell { ch: 0, fg, bg };
+        let blank = Cell { ch: 0, fg, bg, link: 0 };
         cells.truncate(cols - tail.len());
         if let Some(c) = cells.last_mut().filter(|c| c.ch & WIDE != 0) {
             *c = blank;
@@ -1210,6 +1370,8 @@ impl App {
         self.dirty = false;
         self.render_at = None;
         self.batch_start = None;
+        self.unseen = 0;
+        self.last_frame = Instant::now();
     }
 
     /// Position of the text cursor in buffer pixels, for input method popups.
@@ -1231,6 +1393,7 @@ impl App {
     pub fn draw(&mut self, cv: &mut Canvas, age: u64) -> (Vec<Rect>, u64) {
         let mut damage = Vec::new();
         let (cw, ch) = self.cell();
+        self.hover = self.hovered_link();
         let bar = self.build_bar();
         if bar != self.bar_cells {
             self.bar_cells = bar;
@@ -1322,6 +1485,19 @@ impl App {
                 if let Some(s) = p.term.sel {
                     (0..cols).filter(|c| s.contains(line, *c)).for_each(|c| hl[c] = Hl::Select);
                 }
+                if let Some(m) = self.urls.as_ref().filter(|m| m.pane == id) {
+                    for (label, _, col, _) in m.items.iter().filter(|i| i.1 == line && i.0.starts_with(&m.typed)) {
+                        let col = (*col).min(cols - label.len());
+                        for (k, b) in label.bytes().enumerate() {
+                            cells[col + k] = Cell { ch: b.to_ascii_uppercase() as u32, fg: BOLD, ..Default::default() };
+                            hl[col + k] = Hl::Match;
+                        }
+                        // Do not leave half of a double width character behind.
+                        if let Some(c) = cells.get_mut(col + label.len()).filter(|c| c.ch & SPACER != 0) {
+                            *c = Cell::default();
+                        }
+                    }
+                }
                 let mut bar_cursor = None;
                 if let Some((crow, ccol, shape)) = cursor.filter(|c| c.0 == row) {
                     debug_assert_eq!(crow, row);
@@ -1397,6 +1573,35 @@ impl App {
     }
 }
 
+/// Programs choose the target of a hyperlink, so only open harmless kinds.
+fn may_open(url: &str) -> bool {
+    let l = url.to_ascii_lowercase();
+    if let Some(rest) = l.strip_prefix("file://") {
+        let host = rest.split('/').next().unwrap_or("");
+        let mut b = [0u8; 256];
+        unsafe { libc::gethostname(b.as_mut_ptr().cast(), 255) };
+        let me = String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or(&[])).to_ascii_lowercase();
+        return host.is_empty() || host == "localhost" || host == me;
+    }
+    ["https://", "http://", "ftp://", "mailto:"].iter().any(|s| l.starts_with(s))
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.chars().any(char::is_control) {
+        let esc = |c: char| match c {
+            '\'' | '\\' => format!("\\{c}"),
+            c if c.is_ascii_control() => format!("\\x{:02x}", c as u32),
+            c if c.is_control() => format!("\\u{:04x}", c as u32),
+            c => c.into(),
+        };
+        return format!("$'{}'", s.chars().map(esc).collect::<String>());
+    }
+    if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "/._-+,:@%=".contains(c)) {
+        return s.into();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn has(n: &Node, id: PaneId) -> bool {
     let mut v = Vec::new();
     n.leaves(&mut v);
@@ -1450,5 +1655,19 @@ fn spawn_detached(mut c: std::process::Command) {
     let r = c.process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     if let Err(e) = r {
         eprintln!("tabi: {:?}: {e}", c.get_program());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting_and_schemes() {
+        assert_eq!(shell_quote("/a/日本.txt"), "/a/日本.txt");
+        assert_eq!(shell_quote("/a b/it's $x"), r"'/a b/it'\''s $x'");
+        assert_eq!(shell_quote("a\nb'c"), r"$'a\x0ab\'c'");
+        assert!(may_open("https://a") && may_open("file:///tmp/x") && may_open("FILE://localhost/x"));
+        assert!(!may_open("file://evil.example/x") && !may_open("javascript:1") && !may_open("ssh://-oProxy"));
     }
 }
