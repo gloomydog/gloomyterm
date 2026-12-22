@@ -1,4 +1,4 @@
-# tabi
+# gloomyterm
 
 Wayland専用の軽量タイリングターミナル。foot + tmux の環境を1プロセスで置き換えるためのものです。
 
@@ -13,16 +13,16 @@ Wayland専用の軽量タイリングターミナル。foot + tmux の環境を1
 
 ## ビルド
 
-    cargo build --release        # target/release/tabi
+    cargo build --release        # target/release/gloomyterm
     cargo build --profile quick  # 開発用。差分ビルドが速い
 
 必要なもの: freetype2, fontconfig, libxkbcommon
 
 ## 使う
 
-    install -Dm755 target/release/tabi ~/.local/bin/tabi
-    install -Dm644 tabi.desktop ~/.local/share/applications/tabi.desktop
-    install -Dm644 tabi.ini ~/.config/tabi/tabi.ini   # 任意。無くても既定値で動く
+    install -Dm755 target/release/gloomyterm ~/.local/bin/gloomyterm
+    install -Dm644 gloomyterm.desktop ~/.local/share/applications/gloomyterm.desktop
+    install -Dm644 gloomyterm.ini ~/.config/gloomyterm/gloomyterm.ini   # 任意。無くても既定値で動く
 
 ## キー
 

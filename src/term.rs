@@ -1674,7 +1674,7 @@ impl vte::Perform for Term {
             },
             ([], 'c') if raw(0) == 0 => self.reply("\x1b[?62;4;22;52c".into()),
             ([b'>'], 'c') if raw(0) == 0 => self.reply("\x1b[>1;100;0c".into()),
-            ([b'>'], 'q') => self.reply(format!("\x1bP>|tabi({})\x1b\\", env!("CARGO_PKG_VERSION"))),
+            ([b'>'], 'q') => self.reply(format!("\x1bP>|gloomyterm({})\x1b\\", env!("CARGO_PKG_VERSION"))),
             ([b' '], 'q') => self.cursor_shape = raw(0) as u8,
             ([b'!'], 'p') => {
                 self.mode = self.mode & !(mode::INSERT | mode::APP_CURSOR) | mode::WRAP | mode::CURSOR;

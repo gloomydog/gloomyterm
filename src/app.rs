@@ -265,7 +265,7 @@ impl App {
 
     fn update_font(&mut self) {
         if let Err(e) = self.fonts.set_size(self.scale, self.zoom_pt) {
-            eprintln!("tabi: {e}");
+            eprintln!("gloomyterm: {e}");
         }
         self.bar_cells.clear();
         self.relayout();
@@ -338,7 +338,7 @@ impl App {
             Ok(p) => p,
             Err(e) => {
                 self.message = Some(format!("cannot start {}: {e}", argv[0]));
-                eprintln!("tabi: cannot start {}: {e}", argv[0]);
+                eprintln!("gloomyterm: cannot start {}: {e}", argv[0]);
                 return false;
             }
         };
@@ -561,7 +561,7 @@ impl App {
     }
 
     pub fn window_title(&self) -> String {
-        let Some(t) = self.tabs.get(self.tab) else { return "tabi".into() };
+        let Some(t) = self.tabs.get(self.tab) else { return "gloomyterm".into() };
         let title = self.panes.iter().find(|p| p.id == t.active).map(|p| p.term.title.as_str()).unwrap_or("");
         if title.is_empty() { t.command.clone() } else { title.into() }
     }
@@ -1035,7 +1035,7 @@ impl App {
         if font {
             match Fonts::new(&self.cfg.font, &self.cfg.fallback_font, self.scale, self.zoom_pt) {
                 Ok(f) => self.fonts = f,
-                Err(e) => eprintln!("tabi: {e}"),
+                Err(e) => eprintln!("gloomyterm: {e}"),
             }
         }
         for p in &mut self.panes {
@@ -1654,7 +1654,7 @@ fn spawn_detached(mut c: std::process::Command) {
     // Finished children are collected by pty::reap().
     let r = c.process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     if let Err(e) = r {
-        eprintln!("tabi: {:?}: {e}", c.get_program());
+        eprintln!("gloomyterm: {:?}: {e}", c.get_program());
     }
 }
 

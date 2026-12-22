@@ -192,8 +192,8 @@ pub fn run(cfg: PathBuf, dir: Option<String>, cmd: Vec<String>) -> Result<(), St
     let surface = compositor.create_surface(&qh, ());
     let xs = wm.get_xdg_surface(&surface, &qh, ());
     let toplevel = xs.get_toplevel(&qh, ());
-    toplevel.set_app_id("tabi".into());
-    toplevel.set_title("tabi".into());
+    toplevel.set_app_id("gloomyterm".into());
+    toplevel.set_title("gloomyterm".into());
     toplevel.set_min_size(120, 80);
     if app.cfg.maximized {
         toplevel.set_maximized();
@@ -235,7 +235,7 @@ pub fn run(cfg: PathBuf, dir: Option<String>, cmd: Vec<String>) -> Result<(), St
         fullscreen: false,
         frame_pending: false,
         buffers: Vec::new(),
-        title: "tabi".into(),
+        title: "gloomyterm".into(),
         reading: Vec::new(),
         writing: Vec::new(),
         data_mgr,
@@ -572,7 +572,7 @@ impl Wl {
     fn new_buffer(&self, size: (i32, i32)) -> io::Result<Buffer> {
         let len = (size.0 * size.1 * 4) as usize;
         unsafe {
-            let fd = libc::memfd_create(c"tabi".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+            let fd = libc::memfd_create(c"gloomyterm".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -611,7 +611,7 @@ impl Wl {
                     self.buffers.len() - 1
                 }
                 Err(e) => {
-                    eprintln!("tabi: cannot allocate a buffer: {e}");
+                    eprintln!("gloomyterm: cannot allocate a buffer: {e}");
                     self.app.exit = true;
                     return;
                 }

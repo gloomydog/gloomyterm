@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=tabi
+Name=gloomyterm
 GenericName=Terminal
 Comment=Tiling Wayland terminal
-Exec=tabi
+Exec=gloomyterm
 Icon=utilities-terminal
 Terminal=false
 Categories=System;TerminalEmulator;
 Keywords=shell;prompt;command;commandline;
-StartupWMClass=tabi
+StartupWMClass=gloomyterm

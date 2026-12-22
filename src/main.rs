@@ -11,11 +11,11 @@ mod sixel;
 mod term;
 mod wl;
 
-const HELP: &str = "tabi - tiling Wayland terminal
+const HELP: &str = "gloomyterm - tiling Wayland terminal
 
-usage: tabi [options] [-e command [args...]]
+usage: gloomyterm [options] [-e command [args...]]
 
-  -c, --config FILE             use FILE instead of ~/.config/tabi/tabi.ini
+  -c, --config FILE             use FILE instead of ~/.config/gloomyterm/gloomyterm.ini
   -d, --working-directory DIR   start in DIR
   -e, --command CMD [ARGS...]   run CMD instead of the shell
   -h, --help                    show this help
@@ -27,7 +27,7 @@ fn main() {
     while let Some(a) = args.next() {
         let mut value = || {
             args.next().unwrap_or_else(|| {
-                eprintln!("tabi: {a} needs a value");
+                eprintln!("gloomyterm: {a} needs a value");
                 std::process::exit(2)
             })
         };
@@ -39,15 +39,15 @@ fn main() {
                 cmd.extend(args.by_ref());
             }
             "-h" | "--help" => return println!("{HELP}"),
-            "-V" | "--version" => return println!("tabi {}", env!("CARGO_PKG_VERSION")),
+            "-V" | "--version" => return println!("gloomyterm {}", env!("CARGO_PKG_VERSION")),
             _ => {
-                eprintln!("tabi: unknown option {a}\n\n{HELP}");
+                eprintln!("gloomyterm: unknown option {a}\n\n{HELP}");
                 std::process::exit(2);
             }
         }
     }
     if let Err(e) = wl::run(path, dir, cmd) {
-        eprintln!("tabi: {e}");
+        eprintln!("gloomyterm: {e}");
         std::process::exit(1);
     }
 }

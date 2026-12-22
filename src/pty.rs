@@ -48,7 +48,7 @@ impl Pty {
             .collect();
         env.push(cstr(format!("TERM={term}").as_ref()));
         env.push(c"COLORTERM=truecolor".into());
-        env.push(c"TERM_PROGRAM=tabi".into());
+        env.push(c"TERM_PROGRAM=gloomyterm".into());
         let ptrs = |v: &[CString]| -> Vec<*const libc::c_char> {
             v.iter().map(|s| s.as_ptr()).chain([std::ptr::null()]).collect()
         };
@@ -74,7 +74,7 @@ impl Pty {
                     }
                 }
                 libc::execvpe(file.as_ptr(), argp.as_ptr(), envp.as_ptr());
-                let msg = b"tabi: cannot execute the shell\r\n";
+                let msg = b"gloomyterm: cannot execute the shell\r\n";
                 libc::write(2, msg.as_ptr().cast(), msg.len());
                 libc::sleep(2);
                 libc::_exit(127);

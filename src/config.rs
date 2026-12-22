@@ -345,7 +345,7 @@ impl Default for Config {
 pub fn default_path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
     base.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
-        .join("tabi/tabi.ini")
+        .join("gloomyterm/gloomyterm.ini")
 }
 
 impl Config {
@@ -355,11 +355,11 @@ impl Config {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 for e in c.apply(&text) {
-                    eprintln!("tabi: {}: {e}", path.display());
+                    eprintln!("gloomyterm: {}: {e}", path.display());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("tabi: {}: {e}", path.display()),
+            Err(e) => eprintln!("gloomyterm: {}: {e}", path.display()),
         }
         c
     }
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn example_config_is_valid() {
-        let e = Config::default().apply(include_str!("../tabi.ini"));
+        let e = Config::default().apply(include_str!("../gloomyterm.ini"));
         assert!(e.is_empty(), "{e:?}");
     }
 }
