@@ -20,8 +20,11 @@ const IMAGE: u32 = CP_MASK;
 /// Unreferenced images are collected at the latest when they reach this size.
 const IMAGE_SLACK: usize = 16 << 20;
 const IMAGE_MAX: usize = 128 << 20;
-/// Number of hyperlinks that triggers the first collection.
-const LINK_LIMIT: usize = 4096;
+/// Bytes of hyperlinks that trigger the first collection, and the most to keep.
+const LINK_LIMIT: usize = 512 << 10;
+const LINK_MAX: usize = 16 << 20;
+/// Longest control string, such as clipboard contents; anything longer is skipped.
+const STRING_MAX: usize = 16 << 20;
 
 // Cell::fg / Cell::bg layout: 24 bit value, 2 bit kind, flags (fg only).
 pub const KIND: u32 = 3 << 24;
@@ -354,12 +357,17 @@ pub struct Term {
     scratch: Vec<u8>,
     /// The parser is known to be between sequences.
     ground: bool,
+    /// Bytes of the unfinished sequence, and whether the rest of it is being skipped.
+    pending: usize,
+    skip: bool,
     sixel: Option<Box<Decoder>>,
     sixel_scroll: bool,
     sixel_right: bool,
     links: HashMap<u32, Box<str>>,
     link_ids: HashMap<Box<str>, u32>,
     next_link: u32,
+    /// Memory used by links, and when to look for unused ones.
+    link_bytes: usize,
     link_limit: usize,
     pub images: HashMap<u32, Image>,
     next_image: u32,
@@ -416,12 +424,15 @@ impl Term {
             last_char: ' ',
             scratch: Vec::new(),
             ground: true,
+            pending: 0,
+            skip: false,
             sixel: None,
             sixel_scroll: true,
             sixel_right: false,
             links: HashMap::new(),
             link_ids: HashMap::new(),
             next_link: 0,
+            link_bytes: 0,
             link_limit: LINK_LIMIT,
             images: HashMap::new(),
             next_image: 0,
@@ -979,6 +990,12 @@ impl Term {
     /// Parse program output. Plain text between sequences bypasses the parser.
     pub fn feed(&mut self, parser: &mut vte::Parser, mut data: &[u8]) {
         while !data.is_empty() {
+            if self.skip {
+                let Some(n) = data.iter().position(|b| matches!(b, 0x07 | 0x18 | 0x1a | 0x1b)) else { return };
+                self.skip = false;
+                data = &data[n + (data[n] != 0x1b) as usize..];
+                continue;
+            }
             if self.ground {
                 let n = run_len(data, |b| b.wrapping_sub(0x20) < 0x5f);
                 if n > 0 {
@@ -1014,6 +1031,17 @@ impl Term {
             self.ground = false;
             let n = parser.advance_until_terminated(self, data);
             data = &data[n..];
+            self.pending += n;
+            // The parser stores control strings without a limit and keeps the memory.
+            let skip = !self.ground && self.sixel.is_none() && self.pending > STRING_MAX;
+            if skip || self.ground && self.pending > 64 << 10 {
+                *parser = vte::Parser::new();
+                self.skip = skip;
+                self.ground = true;
+            }
+            if self.ground {
+                self.pending = 0;
+            }
         }
     }
 
@@ -1129,12 +1157,20 @@ impl Term {
             self.grid.cur.pen.link = *id;
             return;
         }
-        if self.links.len() >= self.link_limit {
+        // Both strings plus the table entries.
+        let cost = |key: &str| 2 * key.len() + 64;
+        if self.link_bytes >= self.link_limit {
             let used = self.collect(HAS_LINK, |c| c.link);
             self.links.retain(|id, _| used.contains(id));
             self.link_ids.retain(|_, id| used.contains(id));
-            self.link_limit = LINK_LIMIT.max(self.links.len() * 2);
+            self.link_bytes = self.link_ids.keys().map(|k| cost(k)).sum();
+            if self.link_bytes > LINK_MAX {
+                // Text keeps its ids, which no longer lead anywhere.
+                (self.links, self.link_ids, self.link_bytes) = Default::default();
+            }
+            self.link_limit = LINK_LIMIT.max(self.link_bytes * 2);
         }
+        self.link_bytes += cost(&key);
         self.next_link = self.next_link.wrapping_add(1).max(1);
         self.links.insert(self.next_link, uri.into());
         self.link_ids.insert(key.into(), self.next_link);
@@ -1813,7 +1849,7 @@ impl vte::Perform for Term {
             b"8" => {
                 let uri: Vec<_> = params.iter().skip(2).map(|p| String::from_utf8_lossy(p)).collect();
                 let uri: String = uri.join(";").chars().filter(|c| !c.is_control()).collect();
-                if uri.is_empty() || uri.len() > 4096 {
+                if uri.is_empty() || uri.len() + arg(1).len() > 4096 {
                     self.grid.cur.pen.link = 0;
                 } else {
                     let attrs = arg(1);
@@ -1987,7 +2023,7 @@ mod tests {
     #[test]
     fn hyperlinks() {
         let mut t = term(12, 4);
-        t.link_limit = 3;
+        t.link_limit = 300;
         feed(&mut t, "\x1b]8;;https://a.b/;x\x1b\\on\x1b[1me\x1b[0m!\x1b]8;;\x1b\\ two\r\nhttps://c.d/efgh.\r\n");
         assert_eq!(t.url_at(0, 3).as_deref(), Some("https://a.b/;x"));
         assert_eq!(t.url_at(0, 5), None);
@@ -1999,9 +2035,30 @@ mod tests {
         for i in 0..50 {
             feed(&mut t, &format!("\r\x1b]8;;x:{i}\x07z"));
         }
-        assert!(t.links.len() <= 4096 && t.links.len() == t.link_ids.len());
+        assert_eq!(t.links.len(), t.link_ids.len());
         assert_eq!(t.hyperlink_at(0, 0), Some("https://a.b/;x"));
         assert_eq!(t.hyperlink_at(t.last_line(), 0), Some("x:49"));
+    }
+
+    /// Output must not be able to use up the memory.
+    #[test]
+    fn hostile_output_is_bounded() {
+        let mut t = term(80, 24);
+        let mut p = vte::Parser::new();
+        t.feed(&mut p, b"\x1b]52;c;");
+        let junk = vec![b'A'; 1 << 20];
+        (0..20).for_each(|_| t.feed(&mut p, &junk));
+        assert!(t.skip && t.events.is_empty());
+        t.feed(&mut p, b"AAA\x1b\\ok");
+        assert!(!t.skip && t.cursor() == (0, 2));
+        t.feed(&mut p, b"\x1b]2;title\x07");
+        assert_eq!(t.title, "title");
+        // More links in the scrollback than there is room for.
+        let long = "x".repeat(4000);
+        for i in 0..12_000 {
+            t.feed(&mut p, format!("\x1b]8;;http://{i}/{long}\x07z").as_bytes());
+        }
+        assert!(t.link_ids.keys().map(|k| 2 * k.len()).sum::<usize>() <= 2 * LINK_MAX + 10_000);
     }
 
     #[test]
@@ -2094,7 +2151,8 @@ mod tests {
         slow.sb_limit = 50;
         let (mut p, mut sp) = (vte::Parser::new(), vte::Parser::new());
         for _ in 0..60_000 {
-            let s = match rnd() % 15 {
+            let s = match rnd() % 16 {
+                15 => String::from_utf8_lossy(&(0..rnd() % 12).map(|_| (rnd() >> 8) as u8 & [0x7f, 0x1f, 0xff][rnd() % 3]).collect::<Vec<_>>()).into_owned(),
                 14 => format!("\x1b[{};{}8;{};{};{};3m", ["", "0", "1;7", "4:3"][rnd() % 4], 3 + rnd() % 3, 2 + 3 * (rnd() % 2), rnd() % 300, rnd() % 70000),
                 13 => ["\x1b]8;;http://a\x1b\\", "\x1b]8;id=x;b:c;d\x07", "\x1b]8;;\x07", "\x1b]133;A\x07"][rnd() % 4].to_string(),
                 12 => format!("\x1bP{};1q\"1;1#1!{}~-!9~\x1b\\", rnd() % 9, rnd() % 200),

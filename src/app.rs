@@ -8,6 +8,7 @@ use crate::layout::{self, BORDER, Border, Dir, Node, PaneId, Rect};
 use crate::pty::{self, Pty};
 use crate::render::{Canvas, Hl, RowCtx, premul};
 use crate::term::*;
+use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ pub struct Pane {
     pub term: Term,
     parser: vte::Parser,
     pub pty: Pty,
-    pub wbuf: Vec<u8>,
+    pub wbuf: VecDeque<u8>,
     /// The terminal side is gone although the shell is still alive.
     pub eof: bool,
     copy: Option<CopyMode>,
@@ -27,13 +28,14 @@ pub struct Pane {
 
 impl Pane {
     pub fn write(&mut self, data: &[u8]) {
-        self.wbuf.extend_from_slice(data);
+        self.wbuf.extend(data);
         self.flush();
     }
 
     pub fn flush(&mut self) {
         while !self.wbuf.is_empty() {
-            let n = unsafe { libc::write(self.pty.master.as_raw_fd(), self.wbuf.as_ptr().cast(), self.wbuf.len()) };
+            let b = self.wbuf.as_slices().0;
+            let n = unsafe { libc::write(self.pty.master.as_raw_fd(), b.as_ptr().cast(), b.len()) };
             if n <= 0 {
                 let e = std::io::Error::last_os_error();
                 match e.kind() {
@@ -46,7 +48,7 @@ impl Pane {
             self.wbuf.drain(..n as usize);
         }
         if self.wbuf.is_empty() && self.wbuf.capacity() > 4096 {
-            self.wbuf = Vec::new();
+            self.wbuf = VecDeque::new();
         }
     }
 }
@@ -142,6 +144,7 @@ pub struct App {
 }
 
 const MIN_CELLS: i32 = 2;
+const REPLY_MAX: usize = 1 << 20;
 /// Bytes per frame above which the frame rate is halved.
 const FLOOD: usize = 128 << 10;
 
@@ -350,7 +353,7 @@ impl App {
             term,
             parser: vte::Parser::new(),
             pty,
-            wbuf: Vec::new(),
+            wbuf: VecDeque::new(),
             eof: false,
             copy: None,
             drawn_cursor: None,
@@ -574,7 +577,10 @@ impl App {
         p.term.feed(&mut p.parser, data);
         if !p.term.out.is_empty() {
             let out = std::mem::take(&mut p.term.out);
-            p.write(&out);
+            // A program that asks but never reads the answers gets no more of them.
+            if p.wbuf.len() < REPLY_MAX {
+                p.write(&out);
+            }
         }
         for e in std::mem::take(&mut p.term.events) {
             match e {
@@ -789,6 +795,9 @@ impl App {
         let mut c = std::process::Command::new("xdg-open");
         c.arg(url);
         spawn_detached(c);
+        // The text of a link can claim another target than the real one.
+        self.message = Some(format!("opening {url}"));
+        self.redraw();
     }
 
     fn jump_prompt(&mut self, forward: bool) {
@@ -1581,6 +1590,9 @@ fn may_open(url: &str) -> bool {
         let mut b = [0u8; 256];
         unsafe { libc::gethostname(b.as_mut_ptr().cast(), 255) };
         let me = String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or(&[])).to_ascii_lowercase();
+        if percent_decode(&l).trim_end().ends_with(".desktop") {
+            return false; // these start programs
+        }
         return host.is_empty() || host == "localhost" || host == me;
     }
     ["https://", "http://", "ftp://", "mailto:"].iter().any(|s| l.starts_with(s))
@@ -1668,6 +1680,6 @@ mod tests {
         assert_eq!(shell_quote("/a b/it's $x"), r"'/a b/it'\''s $x'");
         assert_eq!(shell_quote("a\nb'c"), r"$'a\x0ab\'c'");
         assert!(may_open("https://a") && may_open("file:///tmp/x") && may_open("FILE://localhost/x"));
-        assert!(!may_open("file://evil.example/x") && !may_open("javascript:1") && !may_open("ssh://-oProxy"));
+        assert!(!may_open("file://evil.example/x") && !may_open("file:///x/a.%64esktop") && !may_open("javascript:1") && !may_open("ssh://-oProxy"));
     }
 }

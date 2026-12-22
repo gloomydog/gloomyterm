@@ -46,8 +46,9 @@ impl Image {
         Image { w, h, extent, cell, px: Pixels::Indexed(pal.into(), out.into()) }
     }
 
+    /// Memory used, with an allowance for bookkeeping that matters for tiny images.
     pub fn bytes(&self) -> usize {
-        match &self.px {
+        256 + match &self.px {
             Pixels::Indexed(p, d) => p.len() * 4 + d.len(),
             Pixels::Full(d) => d.len() * 4,
         }
@@ -266,7 +267,7 @@ mod tests {
         assert_eq!((i.w, i.h), (4, 7));
         assert_eq!((i.get(0, 0), i.get(2, 0), i.get(2, 1), i.get(3, 0)), (0xffff0000, 0xff0000ff, 0xffff0000, 0));
         assert_eq!((i.get(3, 6), i.get(9, 9)), (0xff0000ff, 0));
-        assert_eq!(i.bytes(), 28 + 12);
+        assert_eq!(i.bytes(), 256 + 28 + 12);
         assert_eq!((i.extent, decode("\"1;1#1~---").unwrap().extent), (7, 18));
         // Without raster attributes dots are two pixels high and the image grows as needed.
         let i = decode("#1;1;120;50;100@#0!9~").unwrap();
@@ -277,7 +278,7 @@ mod tests {
     #[test]
     fn many_colors_and_limits() {
         let s: String = (0..400).map(|i| format!("#1;2;{};{};0~", i % 101, i / 101)).collect();
-        assert_eq!(decode(&format!("\"1;1{s}")).unwrap().bytes(), 400 * 6 * 4);
+        assert_eq!(decode(&format!("\"1;1{s}")).unwrap().bytes(), 256 + 400 * 6 * 4);
         let i = decode(&format!("\"1;1;65535;65535{}", "!65535~-".repeat(3000))).unwrap();
         assert!(i.w <= MAX_SIDE && i.w * i.h <= MAX_AREA);
     }

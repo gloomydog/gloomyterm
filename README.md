@@ -22,6 +22,7 @@ Wayland専用の軽量タイリングターミナル。foot + tmux の環境を1
 
     install -Dm755 target/release/gloomyterm ~/.local/bin/gloomyterm
     install -Dm644 gloomyterm.desktop ~/.local/share/applications/gloomyterm.desktop
+    install -Dm644 gloomyterm.svg ~/.local/share/icons/hicolor/scalable/apps/gloomyterm.svg
     install -Dm644 gloomyterm.ini ~/.config/gloomyterm/gloomyterm.ini   # 任意。無くても既定値で動く
 
 ## キー
