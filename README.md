@@ -1,4 +1,4 @@
-<p align="center"><img src="gloomyterm.svg" width="96" alt=""></p>
+<p align="center"><img src="gloomyterm.svg" width="128" alt="gloomyterm icon: a winking shiba"></p>
 
 # gloomyterm
 
@@ -7,6 +7,8 @@ A lightweight, Wayland-only terminal written in Rust, with tiling built in.
 I built gloomyterm to replace my foot + tmux setup with a single process. It uses less memory than [foot](https://codeberg.org/dnkl/foot) in the tests below, and covers the everyday essentials (splits, tabs, copy mode, search, a status bar) without needing tmux.
 
 It does not support X11, and it does not detach and reattach sessions: closing the window ends the programs inside it. If you rely on that, keep using tmux.
+
+![gloomyterm with three panes: Vim on the left, a Sixel image at the top right and a shell at the bottom right](assets/screenshot.png)
 
 ## Memory usage
 
