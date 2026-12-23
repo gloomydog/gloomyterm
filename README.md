@@ -1,78 +1,129 @@
+<p align="center"><img src="gloomyterm.svg" width="96" alt=""></p>
+
 # gloomyterm
 
-Wayland専用の軽量タイリングターミナル。foot + tmux の環境を1プロセスで置き換えるためのものです。
+A lightweight, Wayland-only terminal written in Rust, with tiling built in.
 
-- `wl_shm` へのCPU描画。変わった行だけを描き、変化がなければ何もしない
-- 1プロセス・1スレッド。待機中に起きるのは時計の更新（1分に1回）だけ
-- スクロールバックは行ごとに圧縮して保持（既定50,000行）
-- 分割、タブ、ズーム、viコピーモード、検索、ステータスバーを内蔵
-- text-input-v3 によるIME入力。プレフィックス中とコピーモード中はIMEを自動で切る
-- Sixelによる画像表示（`chafa` `img2sixel` `yazi` など）
-- OSC 8のリンク、URLをキーボードで開く機能、ファイルのドラッグ&ドロップ（パスを入力）
-- 小数スケール、クリップボード/プライマリ選択、OSC 52（書き込みのみ）、同期更新、kitty keyboard（flag 1）
+I built gloomyterm to replace my foot + tmux setup with a single process. It uses less memory than [foot](https://codeberg.org/dnkl/foot) in the tests below, and covers the everyday essentials (splits, tabs, copy mode, search, a status bar) without needing tmux.
 
-## ビルド
+It does not support X11, and it does not detach and reattach sessions: closing the window ends the programs inside it. If you rely on that, keep using tmux.
 
-    cargo build --release        # target/release/gloomyterm
-    cargo build --profile quick  # 開発用。差分ビルドが速い
+## Memory usage
 
-必要なもの: freetype2, fontconfig, libxkbcommon
+Memory in MiB (PSS), lower is better:
 
-## 使う
+| Scenario | gloomyterm | foot | foot + tmux |
+|---|---:|---:|---:|
+| After a little output (40 short lines) | **19.3** | 22.5 | 25.7 |
+| After 50,000 lines, all kept in scrollback | **24.7** | 104.2 | 49.5 |
 
-    install -Dm755 target/release/gloomyterm ~/.local/bin/gloomyterm
-    install -Dm644 gloomyterm.desktop ~/.local/share/applications/gloomyterm.desktop
-    install -Dm644 gloomyterm.svg ~/.local/share/icons/hicolor/scalable/apps/gloomyterm.svg
-    install -Dm644 gloomyterm.ini ~/.config/gloomyterm/gloomyterm.ini   # 任意。無くても既定値で動く
+With foot's default scrollback of 1,000 lines, foot uses 25.8 MiB in the second test, but keeps only those last 1,000 lines.
 
-## キー
+<details>
+<summary>How this was measured</summary>
 
-プレフィックスは `Ctrl+a`。
+- gloomyterm 0.1.0, foot 1.29.0 and tmux 3.8a on Arch Linux (Linux 7.3.9), measured on 2026-12-23.
+- One maximized window with one pane at 1920x1080, scale 1, `monospace:size=18`, background alpha 0.85, in headless sway with the pixman renderer.
+- Scrollback was set to 50,000 lines: in gloomyterm, in foot when used alone, and in tmux for foot + tmux.
+- The 50,000 lines were 3.3 MiB of generated, log-like text with some color. Compression results depend on the content.
+- Values are the median PSS from `/proc/PID/smaps_rollup` over 3 runs (first row) or 5 runs (second row). foot + tmux is the sum of foot, the tmux client and the tmux server. The program running inside the terminal is not counted.
+- About 16 MiB of gloomyterm's total is its two 1080p window buffers, so usage grows with window size.
+- Another foot + tmux session was running on the machine. PSS splits shared pages between processes, which slightly favors foot and tmux here.
 
-| 操作 | 直接 | プレフィックス後 |
+</details>
+
+## Features
+
+- Splits, tabs, zoom, vi-style copy mode, search and a status bar
+- One process, one thread; only changed rows are redrawn, on the CPU through `wl_shm`
+- Compressed scrollback, 50,000 lines by default
+- IME input through text-input-v3, switched off automatically after the prefix key and in copy mode
+- Sixel images (`chafa`, `img2sixel`, `yazi` and others)
+- OSC 8 hyperlinks, opening URLs from the keyboard, and drag and drop of files to insert their paths
+- Fractional scaling, clipboard and primary selection, OSC 52 (write only), synchronized updates, and the kitty keyboard protocol (flag 1)
+
+## Install
+
+You need a Rust toolchain with edition 2024 support (1.85 or later), freetype2, fontconfig and libxkbcommon.
+
+```sh
+cargo build --release
+install -Dm755 target/release/gloomyterm ~/.local/bin/gloomyterm
+install -Dm644 gloomyterm.desktop ~/.local/share/applications/gloomyterm.desktop
+install -Dm644 gloomyterm.svg ~/.local/share/icons/hicolor/scalable/apps/gloomyterm.svg
+```
+
+For development, `cargo build --profile quick` gives faster incremental builds.
+
+## Configuration
+
+gloomyterm works without a config file. To change the defaults, copy the sample and edit it:
+
+```sh
+install -Dm644 gloomyterm.ini ~/.config/gloomyterm/gloomyterm.ini
+```
+
+Press `Ctrl+a` then `r` to reload it.
+
+## Key bindings
+
+The prefix is `Ctrl+a`.
+
+| Action | Direct | After the prefix |
 |---|---|---|
-| 左右に分割 | `Alt+Enter` `Alt+\` | `Enter` `\` `\|` `%` |
-| 上下に分割 | `Alt+-` | `-` `"` |
-| ペイン移動 | `Alt+h/j/k/l` | `h/j/k/l` 矢印 `o` `;` |
-| サイズ変更 | 境界をドラッグ | `H/J/K/L`（連打可） `Ctrl+矢印` |
-| ペインを閉じる | `Alt+x` | `x` |
-| 最大化の切替 | `Alt+z` | `z` |
-| 新しいタブ | `Alt+t` | `c` `t` |
-| タブ切替 | `Alt+1`〜`5` | `1`〜`9` `n` `p` `Tab` |
-| タブ名変更 / 閉じる | | `,` / `&` |
-| 入替 / 独立タブ化 / 配置の切替 | | `{` `}` / `!` / `Space` |
-| コピーモード / 検索 | `Ctrl+Shift+r`（検索） | `[` / `/` |
-| 貼り付け | `Ctrl+Shift+v` | `]` |
-| リンクにラベルを出して開く（`Shift`を押しながらでコピー） | `Ctrl+Shift+o` | `u` |
-| 前 / 次のプロンプトへ | `Ctrl+Shift+z` / `Ctrl+Shift+x` | |
-| 設定の再読み込み | | `r` |
+| Split left/right | `Alt+Enter` `Alt+\` | `Enter` `\` `\|` `%` |
+| Split top/bottom | `Alt+-` | `-` `"` |
+| Move between panes | `Alt+h/j/k/l` | `h/j/k/l`, arrows, `o` `;` |
+| Resize pane | Drag the border | `H/J/K/L` (repeatable), `Ctrl+arrows` |
+| Close pane | `Alt+x` | `x` |
+| Toggle zoom | `Alt+z` | `z` |
+| New tab | `Alt+t` | `c` `t` |
+| Switch tab | `Alt+1` to `Alt+5` | `1` to `9`, `n` `p` `Tab` |
+| Rename / close tab | | `,` / `&` |
+| Swap panes / move pane to a new tab / next layout | | `{` `}` / `!` / `Space` |
+| Copy mode | | `[` |
+| Search | `Ctrl+Shift+r` | `/` |
+| Copy | `Ctrl+Shift+c` | |
+| Paste | `Ctrl+Shift+v` | `]` |
+| Label links and open one (hold `Shift` to copy it) | `Ctrl+Shift+o` | `u` |
+| Previous / next prompt | `Ctrl+Shift+z` / `Ctrl+Shift+x` | |
+| Scroll by page | `Shift+PageUp/PageDown` | |
+| Font size: larger / smaller / reset | `Ctrl+plus` / `Ctrl+minus` / `Ctrl+0` | |
+| New window | `Ctrl+Shift+n` | |
+| Open a URL | `Ctrl+click` | |
+| Reload config | | `r` |
 
-ほかに `Ctrl+Shift+c`、`Shift+PageUp/Down`、`Ctrl+plus/minus/0`、`Ctrl+Shift+n`、`Ctrl+クリック`（URLを開く）。
-マウスを使うアプリの上で文字を選択するときは `Shift` を押しながらドラッグします。
+To select text over an application that uses the mouse, hold `Shift` while dragging.
 
-コピーモード: `h j k l w b e 0 ^ $ g g G H M L`、`Ctrl+u/d/b/f`、`v` `V` `Ctrl+v`、`o`、`y`/`Enter`、`/ ? n N`、`q`。
+Copy mode keys: `h j k l w b e 0 ^ $ gg G H M L`, `Ctrl+u/d/b/f`, `v` `V` `Ctrl+v`, `o`, `y`/`Enter`, `/ ? n N`, `q`.
 
-## プロンプト間の移動
+### Jumping between prompts
 
-シェルがプロンプトの位置を知らせる必要があります（OSC 133）。bashでは`~/.bashrc`の最後に次を足します。
-starshipを使っている場合も、`starship init`より後に置けば動きます。
+Your shell has to mark its prompts with OSC 133. For bash, add this to the end of `~/.bashrc` (after `starship init`, if you use starship):
 
-    PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}printf '\\e]133;A\\e\\\\'"
+```sh
+PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}printf '\\e]133;A\\e\\\\'"
+```
 
-## 対応していないもの
+## Not supported
 
-- tmuxのデタッチ/アタッチ。ウィンドウを閉じると中のプログラムも終わる
-- kitty / iTerm2 方式の画像、リガチャ
-- サーバー側装飾の無いコンポジタ（GNOME）でのタイトルバー
+- Detaching and reattaching sessions
+- kitty and iTerm2 image protocols
+- Ligatures
+- Title bars on compositors without server-side decorations, such as GNOME
 
-## 構成
+## Source layout
 
-| ファイル | 内容 |
+| File | Contents |
 |---|---|
-| `term.rs` | VTエミュレーション、画面、圧縮スクロールバック、リフロー |
-| `layout.rs` | タイリングの木 |
-| `app.rs` | タブ、ペイン、入力、描画の組み立て |
-| `wl.rs` | Waylandプロトコル、バッファ、メインループ |
-| `sixel.rs` | Sixelの復号と画像の保持 |
-| `font.rs` `boxdraw.rs` `render.rs` | グリフと描画 |
-| `copy.rs` `keys.rs` `config.rs` `pty.rs` | コピーモード、キー符号化、設定、子プロセス |
+| `term.rs` | VT emulation, screen, compressed scrollback, reflow |
+| `layout.rs` | Tiling tree |
+| `app.rs` | Tabs, panes, input, frame composition |
+| `wl.rs` | Wayland protocols, buffers, main loop |
+| `sixel.rs` | Sixel decoding and image storage |
+| `font.rs` `boxdraw.rs` `render.rs` | Glyphs and drawing |
+| `copy.rs` `keys.rs` `config.rs` `pty.rs` | Copy mode, key encoding, configuration, child processes |
+
+## License
+
+[MIT](LICENSE)

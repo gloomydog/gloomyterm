@@ -3,6 +3,7 @@ name = "gloomyterm"
 version = "0.1.0"
 edition = "2024"
 description = "Wayland-native tiling terminal with a small memory footprint"
+license = "MIT"
 
 [dependencies]
 wayland-client = "0.31"
