@@ -322,6 +322,17 @@ fn unpack(p: &[u8], out: &mut Vec<Cell>) -> bool {
     p[0] & WRAPPED != 0
 }
 
+/// Visible rows `top..=bot` moved up by `n` (down if negative).
+struct Scroll {
+    clock: u64,
+    top: usize,
+    bot: usize,
+    n: isize,
+}
+
+/// Scrolls to remember; a buffer older than the oldest one is redrawn completely.
+const SCROLLS_MAX: usize = 64;
+
 pub struct Term {
     pub cols: usize,
     pub rows: usize,
@@ -343,6 +354,13 @@ pub struct Term {
     pub sync: Option<Instant>,
     pub clock: u64,
     pub dirty_all: u64,
+    scrolls: Vec<Scroll>,
+    /// Clock of the newest scroll that was forgotten.
+    scrolls_lost: u64,
+    /// The visible rows have moved since the last frame.
+    pub scrolled: bool,
+    /// Screen row the cursor was last drawn on, until that row moves.
+    pub drawn_row: Option<usize>,
     pub out: Vec<u8>,
     pub events: Vec<Event>,
     pub title: String,
@@ -411,6 +429,10 @@ impl Term {
             sync: None,
             clock: 1,
             dirty_all: 1,
+            scrolls: Vec::new(),
+            scrolls_lost: 0,
+            scrolled: false,
+            drawn_row: None,
             out: Vec::new(),
             events: Vec::new(),
             title: String::new(),
@@ -456,20 +478,74 @@ impl Term {
     pub fn kitty_flags(&self) -> u8 {
         self.grid.kbd.last().copied().unwrap_or(0)
     }
+    /// Clock of the last change to visible row `r`, not counting scrolls.
     pub fn row_stamp(&self, r: usize) -> u64 {
-        if self.view > 0 {
-            // Scrolled view: any change may shift what is visible.
-            return self.grid.rows.iter().map(|r| r.stamp).max().unwrap_or(0).max(self.dirty_all);
+        // Lines in the scrollback never change.
+        r.checked_sub(self.view).map_or(0, |r| self.grid.rows[r].stamp).max(self.dirty_all)
+    }
+    /// Where each visible row was at `age`; `None` for rows that were not visible then.
+    pub fn row_sources(&self, age: u64) -> Vec<Option<usize>> {
+        if self.dirty_all.max(self.scrolls_lost) > age {
+            return vec![None; self.rows];
         }
-        self.grid.rows[r].stamp.max(self.dirty_all)
+        let mut src: Vec<_> = (0..self.rows).map(Some).collect();
+        for s in self.scrolls.iter().filter(|s| s.clock > age) {
+            let (part, n) = (&mut src[s.top..=s.bot], s.n.unsigned_abs());
+            if s.n > 0 {
+                part.rotate_left(n);
+                let keep = part.len() - n;
+                part[keep..].fill(None);
+            } else {
+                part.rotate_right(n);
+                part[..n].fill(None);
+            }
+        }
+        src
+    }
+    /// Remember that visible rows are about to move.
+    fn note_scroll(&mut self, top: usize, bot: usize, n: isize) {
+        // The old cursor image moves along with its row and has to be painted over.
+        if let Some(r) = self.drawn_row.take() {
+            self.stamp_row(r);
+        }
+        self.scrolled = true;
+        let max = (bot + 1 - top) as isize;
+        let clock = self.clock;
+        match self.scrolls.last_mut() {
+            Some(s) if (s.clock, s.top, s.bot, s.n > 0) == (clock, top, bot, n > 0) => s.n = (s.n + n).clamp(-max, max),
+            _ => {
+                if self.scrolls.len() == SCROLLS_MAX {
+                    self.scrolls_lost = self.scrolls.remove(0).clock;
+                }
+                self.scrolls.push(Scroll { clock, top, bot, n: n.clamp(-max, max) });
+            }
+        }
+    }
+    /// Like `note_scroll`, for rows of the screen instead of the view.
+    fn note_screen_scroll(&mut self, top: usize, bot: usize, n: isize) {
+        if self.view > 0 || self.pinned || self.sel.is_some() {
+            // Highlights belong to line numbers, which may not move with the rows.
+            self.scrolled = true;
+            self.touch_all();
+        } else {
+            self.note_scroll(top, bot, n);
+        }
     }
     pub fn stamp_row(&mut self, r: usize) {
         if let Some(row) = self.grid.rows.get_mut(r) {
             row.stamp = self.clock;
         }
     }
+    /// Like `stamp_row`, for a row of the view.
+    pub fn stamp_view_row(&mut self, r: usize) {
+        match r.checked_sub(self.view) {
+            Some(r) => self.stamp_row(r),
+            None => self.touch_all(),
+        }
+    }
     pub fn touch_all(&mut self) {
         self.dirty_all = self.clock;
+        self.scrolls.clear();
     }
     /// Absolute number of the first line that still exists.
     pub fn first_line(&self) -> u64 {
@@ -503,8 +579,8 @@ impl Term {
     pub fn set_view(&mut self, v: usize) {
         let v = if self.alt_screen() { 0 } else { v.min(self.sb.len()) };
         if v != self.view {
+            self.note_scroll(0, self.rows - 1, self.view as isize - v as isize);
             self.view = v;
-            self.touch_all();
         }
     }
     pub fn scroll_view(&mut self, up: isize) {
@@ -829,6 +905,11 @@ impl Term {
 
     fn scroll_up(&mut self, top: usize, bot: usize, n: usize) {
         let n = n.min(bot + 1 - top);
+        // A view that is entirely in the scrollback stays as it is while it can follow.
+        let (view, before) = (self.view, self.screen_line());
+        if view < self.rows {
+            self.note_screen_scroll(top, bot, n as isize);
+        }
         if top == 0 && self.main.is_none() && self.sb_limit > 0 {
             for i in 0..n {
                 let r = &self.grid.rows[i];
@@ -843,23 +924,29 @@ impl Term {
                 }
             }
         }
+        if view >= self.rows && (self.view - view) as u64 != self.screen_line() - before {
+            self.touch_all();
+        }
         let (blank, clock) = (self.eraser(), self.clock);
         let rows = &mut self.grid.rows[top..=bot];
         rows.rotate_left(n);
         let keep = rows.len() - n;
-        rows[keep..].iter_mut().for_each(|r| r.clear(blank));
-        for r in rows {
+        for r in &mut rows[keep..] {
+            r.clear(blank);
             r.stamp = clock;
         }
     }
 
     fn scroll_down(&mut self, top: usize, bot: usize, n: usize) {
         let n = n.min(bot + 1 - top);
+        if self.view < self.rows {
+            self.note_screen_scroll(top, bot, -(n as isize));
+        }
         let (blank, clock) = (self.eraser(), self.clock);
         let rows = &mut self.grid.rows[top..=bot];
         rows.rotate_right(n);
-        rows[..n].iter_mut().for_each(|r| r.clear(blank));
-        for r in rows {
+        for r in &mut rows[..n] {
+            r.clear(blank);
             r.stamp = clock;
         }
     }

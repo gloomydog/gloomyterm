@@ -1456,15 +1456,18 @@ impl App {
             } else {
                 None
             };
-            if cursor != p.drawn_cursor {
-                if p.term.view > 0 {
-                    p.term.touch_all();
-                }
-                for c in [cursor, p.drawn_cursor].into_iter().flatten() {
-                    p.term.stamp_row(c.0);
+            let scrolled = std::mem::take(&mut p.term.scrolled);
+            if scrolled && (p.copy.is_some() || self.urls.as_ref().is_some_and(|m| m.pane == id)) {
+                p.term.touch_all();
+            }
+            if scrolled || cursor != p.drawn_cursor {
+                // After a scroll the old position is already taken care of.
+                for c in [cursor, p.drawn_cursor.filter(|_| !scrolled)].into_iter().flatten() {
+                    p.term.stamp_view_row(c.0);
                 }
                 p.drawn_cursor = cursor;
             }
+            p.term.drawn_row = cursor.and_then(|c| c.0.checked_sub(p.term.view));
 
             let reverse = p.term.is(mode::REVERSE);
             let (cols, rows) = (p.term.cols, p.term.rows);
@@ -1479,8 +1482,26 @@ impl App {
                     damage.push(e);
                 }
             }
+            // Rows that only moved are copied within the buffer. They keep their order, so
+            // going down for upward moves and up for downward ones never overwrites a source.
+            let src = if full { vec![None; rows] } else { p.term.row_sources(age) };
+            let from = |row: usize| src[row].filter(|_| p.term.row_stamp(row) <= age);
+            let area = |row: usize, n: usize| Rect { x: r.x, y: r.y + row as i32 * ch, w: r.w.min(cols as i32 * cw), h: n as i32 * ch };
+            let mut moves: Vec<(usize, usize, usize)> = Vec::new();
             for row in 0..rows {
-                if !full && p.term.row_stamp(row) <= age {
+                let Some(s) = from(row).filter(|s| *s != row) else { continue };
+                match moves.last_mut() {
+                    Some((s0, d0, n)) if (*s0 + *n, *d0 + *n) == (s, row) => *n += 1,
+                    _ => moves.push((s, row, 1)),
+                }
+            }
+            let (up, down): (Vec<_>, Vec<_>) = moves.into_iter().partition(|m| m.0 > m.1);
+            for (s, d, n) in up.into_iter().chain(down.into_iter().rev()) {
+                cv.shift(area(s, n), area(d, n).y);
+                damage.push(area(d, n));
+            }
+            for row in 0..rows {
+                if from(row).is_some() {
                     continue;
                 }
                 let line = p.term.view_line(row);
@@ -1681,5 +1702,75 @@ mod tests {
         assert_eq!(shell_quote("a\nb'c"), r"$'a\x0ab\'c'");
         assert!(may_open("https://a") && may_open("file:///tmp/x") && may_open("FILE://localhost/x"));
         assert!(!may_open("file://evil.example/x") && !may_open("file:///x/a.%64esktop") && !may_open("javascript:1") && !may_open("ssh://-oProxy"));
+    }
+
+    /// Updating an old buffer must give the same pixels as drawing everything again.
+    #[test]
+    fn incremental_drawing_matches_full() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize % n
+        };
+        let mut a = App::new("/nonexistent".into(), None, vec!["sleep".into(), "1000".into()]).unwrap();
+        a.cfg.bar = BarPos::None;
+        a.cfg.shell = vec!["sleep".into(), "1000".into()];
+        a.cfg.scrollback = 40;
+        let (cw, ch) = a.cell();
+        let (w, h) = (cw * 25 + 3, ch * 9 + 5);
+        a.set_size(w, h);
+        a.split(true);
+        let mut bufs = [(vec![0u32; (w * h) as usize], 0), (vec![0u32; (w * h) as usize], 0)];
+        for step in 0..6000 {
+            for _ in 0..rnd(4) {
+                let id = a.panes[rnd(2)].id;
+                let s = match rnd(20) {
+                    0..=6 => format!("{}\r\n", ["", "ab", "日本語", "\x1b[41mred\x1b[m x", "0123456789abcdef"][rnd(5)]),
+                    7..=9 => ["x", "\x1b[4mu\x1b[m", "\r"][rnd(3)].into(),
+                    10 => format!("\x1b[{};{}r", 1 + rnd(8), 1 + rnd(9)),
+                    11 => "\x1b[r".into(),
+                    12 | 13 => format!("\x1b[{}{}", 1 + rnd(4), ["S", "T", "L", "M"][rnd(4)]),
+                    14 | 15 => format!("\x1b[{};{}H", 1 + rnd(9), 1 + rnd(12)),
+                    16 => "\x1bM".into(),
+                    17 => ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?25l", "\x1b[?25h", "\x1b[3J", "\x1b[2J"][rnd(6)].into(),
+                    18 => "line\r\n".repeat(rnd(60)),
+                    _ => ["\x1b[2 q", "\x1b[4 q", "\x1b[6 q"][rnd(3)].into(),
+                };
+                a.feed(id, s.as_bytes());
+            }
+            match rnd(30) {
+                0..=5 => {
+                    let n = rnd(9) as isize - 4;
+                    a.panes[rnd(2)].term.scroll_view(n);
+                }
+                6 => a.panes[rnd(2)].term.set_view(0),
+                7 => {
+                    // Input methods are switched off in copy mode.
+                    a.set_preedit(String::new());
+                    a.enter_copy();
+                }
+                8 | 9 if a.active().copy.is_some() => a.leave_copy(),
+                10..=12 if a.active().copy.is_some() => a.copy_key(b"jkGvHL"[rnd(6)] as u32, 0),
+                13 => a.set_focused(rnd(2) == 0),
+                14 if a.active().copy.is_none() => a.set_preedit(["", "かな"][rnd(2)].into()),
+                15 => {
+                    let t = &mut a.panes[rnd(2)].term;
+                    let l = t.view_line(0);
+                    t.set_sel(Some(t.word_at(l + rnd(5) as u64, 1)).filter(|_| rnd(2) == 0));
+                }
+                _ => {}
+            }
+            let b = &mut bufs[(rnd(4) == 0) as usize];
+            let (_, clock) = a.draw(&mut Canvas { px: &mut b.0, w, h }, b.1);
+            b.1 = clock;
+            let mut full = vec![0; (w * h) as usize];
+            a.draw(&mut Canvas { px: &mut full, w, h }, 0);
+            if let Some(i) = (0..full.len()).find(|i| full[*i] != b.0[*i]) {
+                panic!("step {step}: pixel {},{} differs (cell {cw}x{ch})", i as i32 % w, i as i32 / w);
+            }
+            a.end_frame();
+        }
     }
 }

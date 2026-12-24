@@ -4,7 +4,7 @@
 
 A lightweight, Wayland-only terminal written in Rust, with tiling built in.
 
-I built gloomyterm to replace my foot + tmux setup with a single process. It uses less memory than [foot](https://codeberg.org/dnkl/foot) in the tests below, and covers the everyday essentials (splits, tabs, copy mode, search, a status bar) without needing tmux.
+I built gloomyterm to replace my foot + tmux setup with a single process. It uses less memory and no more CPU time than [foot](https://codeberg.org/dnkl/foot) in the tests below, and covers the everyday essentials (splits, tabs, copy mode, search, a status bar) without needing tmux.
 
 It does not support X11, and it does not detach and reattach sessions: closing the window ends the programs inside it. If you rely on that, keep using tmux.
 
@@ -34,10 +34,35 @@ With foot's default scrollback of 1,000 lines, foot uses 25.8 MiB in the second 
 
 </details>
 
+## CPU usage
+
+CPU time in seconds, summed over all threads, lower is better. The percentage is the average load, where 100% is one core:
+
+| Scenario | gloomyterm | foot | foot + tmux |
+|---|---:|---:|---:|
+| Idle for 8 s | 0.001 (0%) | 0.001 (0%) | 0.001 (0%) |
+| One character at a time, 20 per second for 8 s | **0.08** (1%) | 0.14 (2%) | 0.19 (2%) |
+| Scrolling, 30 lines per second for 8 s | **0.73** (9%) | 1.16 (15%) | 1.42 (18%) |
+| Redrawing the whole screen in color, 30 times per second for 8 s | **3.13** (39%) | 8.20 (103%) | 13.73 (172%) |
+| Printing 88 MB at once | **2.92** (99%) | 6.93 (237%) | 56.62 (270%) |
+
+Printing the 88 MB took about as long in gloomyterm (3.0 s) as in foot (2.9 s), which spreads the work over several threads. foot + tmux took 21.0 s.
+
+<details>
+<summary>How this was measured</summary>
+
+- gloomyterm 0.1.1, foot 1.29.0 and tmux 3.8a on Arch Linux (Linux 7.3.9), on an Intel Core i5-1035G1 with the `powersave` governor, measured on 2026-12-24.
+- The same window, font, scrollback and headless sway as in the memory test. The window did not have keyboard focus.
+- Values are the median of 3 runs, read from `/proc/PID/task/*/schedstat`. foot + tmux is the sum of foot, the tmux client and the tmux server. The compositor and the program running inside the terminal are not counted.
+- The output was generated, log-like text with some color, except for the whole screen test, where every cell got a random character and one of 240 colors.
+- Real keyboard input, input methods and scrolling back through the history were not measured.
+
+</details>
+
 ## Features
 
 - Splits, tabs, zoom, vi-style copy mode, search and a status bar
-- One process, one thread; only changed rows are redrawn, on the CPU through `wl_shm`
+- One process, one thread; only changed rows are redrawn, on the CPU through `wl_shm`, and scrolling moves the rows already drawn
 - Compressed scrollback, 50,000 lines by default
 - IME input through text-input-v3, switched off automatically after the prefix key and in copy mode
 - Sixel images (`chafa`, `img2sixel`, `yazi` and others)

@@ -54,6 +54,20 @@ impl Canvas<'_> {
         }
     }
 
+    /// Move the contents of `r` vertically so that they end up at `y`.
+    pub fn shift(&mut self, r: Rect, y: i32) {
+        let (x0, x1) = (r.x.clamp(0, self.w), (r.x + r.w).clamp(0, self.w));
+        let mut line = |i: i32| {
+            let (from, to) = (((r.y + i) * self.w) as usize, ((y + i) * self.w) as usize);
+            self.px.copy_within(from + x0 as usize..from + x1 as usize, to + x0 as usize);
+        };
+        if y < r.y {
+            (0..r.h).for_each(&mut line);
+        } else {
+            (0..r.h).rev().for_each(&mut line);
+        }
+    }
+
     fn glyph(&mut self, g: &Glyph, x: i32, y: i32, clip: Rect, fg: u32) {
         let (gx, gy) = (x + g.left, y + g.top);
         let (x0, x1) = (gx.max(clip.x).max(0), (gx + g.w as i32).min(clip.x + clip.w).min(self.w));
